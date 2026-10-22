@@ -451,7 +451,8 @@ def cell_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
                        _mean(selected_benefits) if selected else None)
 
 
-def cell_registered_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
+def cell_registered_metrics(records: Iterable[EvaluationRecord], *,
+                            cached_aucs: dict[str, float | None] | None = None) -> CellMetrics:
     """Frozen cell arithmetic limited to fields consumed by the registered vector.
 
     Each retained expression and input order matches cell_metrics. In particular,
@@ -474,9 +475,13 @@ def cell_registered_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
         values[f"{method}.bs"] = _mean(sum(component) for component in components)
         if method in {"V1", "B3"}:
             for ci, cls in enumerate(CLASSES):
-                scores = [(state.log_probabilities[ci], row.truth.canonical_class == cls)
-                          for row, state in zip(rows, states)]
-                values[f"{method}.auc.{cls}"] = exact_auc(scores)
+                name = f"{method}.auc.{cls}"
+                if cached_aucs is None:
+                    scores = [(state.log_probabilities[ci], row.truth.canonical_class == cls)
+                              for row, state in zip(rows, states)]
+                    values[name] = exact_auc(scores)
+                else:
+                    values[name] = cached_aucs[name]
             values[f"{method}.macro_auc"] = _mean(values[f"{method}.auc.{cls}"] for cls in CLASSES)
     directional = [row for row in rows if row.truth.canonical_class in (L, S)]
     b3_side_pieces = ()
@@ -491,8 +496,10 @@ def cell_registered_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
             values[f"{method}.side_error"] = _mean(float(piece[2] != row.truth.canonical_class)
                                                      for piece, row in zip(pieces, directional))
         if method == "V1":
-            values[f"{method}.side_auc"] = exact_auc((piece[3], row.truth.canonical_class == L)
-                                                           for piece, row in zip(pieces, directional))
+            values[f"{method}.side_auc"] = (
+                exact_auc((piece[3], row.truth.canonical_class == L)
+                          for piece, row in zip(pieces, directional))
+                if cached_aucs is None else cached_aucs[f"{method}.side_auc"])
     for baseline in ("B1", "B3"):
         for metric in ("ll", "bs", "side_ll"):
             a, b = values[f"{baseline}.{metric}"], values[f"V1.{metric}"]

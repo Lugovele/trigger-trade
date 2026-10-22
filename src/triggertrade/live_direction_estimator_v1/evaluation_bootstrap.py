@@ -18,6 +18,7 @@ import numpy as np
 
 from .evaluation_stage import (StageEvidence, compute_stage, index_registered_vector,
                                registered_vector_only)
+from .evaluation_auc_cache import index_auc_vector
 
 SEED = 20261017
 PRIMARY_BLOCK = 2016
@@ -256,10 +257,12 @@ def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
                replicate_count: int, checkpoint_dir: Path | None = None,
                identity: Mapping[str, str] | None = None,
                progress: Callable[[int, int, int], None] | None = None,
-               checkpoint_interval: int = CHECKPOINT_INTERVAL) -> BootstrapResult:
+               checkpoint_interval: int = CHECKPOINT_INTERVAL,
+               cache_auc: bool = True) -> BootstrapResult:
     """Private small-fixture seam; production wrapper below freezes all settings."""
     observed = compute_stage(stage).registered_vector
     indexed = index_registered_vector(stage)
+    auc_index = index_auc_vector(indexed) if cache_auc else None
     if checkpoint_dir is not None and (not identity or checkpoint_interval < 1):
         raise ValueError("checkpoint requires identity and positive interval")
     saved = _checkpoint_payload(checkpoint_dir, identity) if checkpoint_dir else None
@@ -304,7 +307,7 @@ def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
                 raise ValueError("checkpoint RNG or draw continuity mismatch")
         for replicate in range(start, replicate_count):
             draws = _draw(stage, length, generator, index_hash)
-            vectors.append(registered_vector_only(indexed, draws))
+            vectors.append(registered_vector_only(indexed, draws, auc_index=auc_index))
             completed = replicate + 1
             if checkpoint_dir and (completed % checkpoint_interval == 0 or
                                    completed == replicate_count):

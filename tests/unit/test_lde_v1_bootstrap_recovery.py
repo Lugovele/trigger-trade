@@ -16,6 +16,12 @@ from triggertrade.live_direction_estimator_v1.evaluation_stage import (
 from triggertrade.live_direction_estimator_v1.evaluation_bootstrap import (
     _bootstrap, _checkpoint_payload, moving_block_indices, randint_raw, _pcg64,
 )
+from triggertrade.live_direction_estimator_v1.evaluation_auc_cache import (
+    index_auc_vector, sorted_auc, weighted_auc,
+)
+from triggertrade.live_direction_estimator_v1.evaluation_numeric import (
+    index_numeric_vector, numeric_vector_only,
+)
 
 
 def _bits(vector):
@@ -79,8 +85,97 @@ def test_bootstrap_auc_optimization_bitwise_matches_original(monkeypatch):
     stage = _development()
     optimized = _bootstrap(stage, lengths=(2, 3), replicate_count=5)
     monkeypatch.setattr(metrics, "exact_auc", _original_exact_auc)
-    original = _bootstrap(stage, lengths=(2, 3), replicate_count=5)
+    original = _bootstrap(stage, lengths=(2, 3), replicate_count=5, cache_auc=False)
     assert _hexify(optimized) == _hexify(original)
+
+
+def test_cached_auc_and_numeric_index_match_oracle_across_draws():
+    from tools.lde_v1.bench_bootstrap_synthetic import fixture
+
+    for unique_scores in (False, True):
+        stage = fixture(64, unique_scores=unique_scores)
+        indexed = index_registered_vector(stage)
+        auc = index_auc_vector(indexed)
+        numeric = index_numeric_vector(stage)
+        generator = _pcg64()
+        for length in (2, 16, 32):
+            for _ in range(4):
+                draws = {phase.phase_id: moving_block_indices(len(phase.positions), length,
+                    lambda m: randint_raw(generator.random_raw, m)) for phase in stage.phases}
+                reference = _bits(registered_vector_only(indexed, draws))
+                assert len(reference) == 69
+                assert _bits(registered_vector_only(indexed, draws, auc_index=auc)) == reference
+                assert _bits(numeric_vector_only(numeric, draws)) == reference
+                assert _bits(numeric_vector_only(numeric, draws, auc_index=auc)) == reference
+
+
+def test_cached_auc_bootstrap_stream_bands_checkpoint_and_resume(tmp_path: Path, monkeypatch):
+    import triggertrade.live_direction_estimator_v1.evaluation_bootstrap as module
+
+    stage = _development()
+    reference = _bootstrap(stage, lengths=(2, 3), replicate_count=5, cache_auc=False)
+    cached = _bootstrap(stage, lengths=(2, 3), replicate_count=5)
+    assert _hexify(cached) == _hexify(reference)
+    identity = {"run": "auc-cache-fixture", "revision": "synthetic", "spec": "synthetic"}
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    _bootstrap(stage, lengths=(2, 3), replicate_count=5, cache_auc=False,
+               checkpoint_dir=old_dir, identity=identity, checkpoint_interval=2)
+    real_publish = module._publish_checkpoint
+    calls = 0
+
+    def interrupt(path, payload):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("synthetic interruption")
+        return real_publish(path, payload)
+
+    monkeypatch.setattr(module, "_publish_checkpoint", interrupt)
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        _bootstrap(stage, lengths=(2, 3), replicate_count=5,
+                   checkpoint_dir=new_dir, identity=identity, checkpoint_interval=2)
+    monkeypatch.setattr(module, "_publish_checkpoint", real_publish)
+    resumed = _bootstrap(stage, lengths=(2, 3), replicate_count=5,
+                         checkpoint_dir=new_dir, identity=identity, checkpoint_interval=2)
+    assert _hexify(resumed) == _hexify(reference)
+    assert _checkpoint_payload(old_dir, identity) == _checkpoint_payload(new_dir, identity)
+
+
+def test_cached_auc_handles_signed_zero_ties_missing_and_undefined():
+    from triggertrade.live_direction_estimator_v1.evaluation_metrics import exact_auc
+
+    stage = _development()
+    phase = stage.phases[0]
+    bucket = ((phase.records[0],), (phase.records[1],), (phase.records[2],))
+    index = sorted_auc(bucket, method="V1", class_index=0)
+    for selected in ((0, 0, 1, 2), (0, 0, 0), (1, 2, 2)):
+        weights = [selected.count(i) for i in range(len(bucket))]
+        explicit = [(bucket[i][0].prediction.calibrated.log_probabilities[0],
+                     bucket[i][0].truth.canonical_class == L) for i in selected]
+        result, reference = weighted_auc(index, weights), exact_auc(explicit)
+        assert (None if result is None else result.hex()) == (
+            None if reference is None else reference.hex())
+    # +0.0 and -0.0 belong to one exact-score tie group.
+    from array import array
+    from triggertrade.live_direction_estimator_v1.evaluation_auc_cache import SortedAuc
+    zero = SortedAuc(array("I", (0, 1)), (0.0, -0.0), bytes((1, 0)), array("I", (0, 1)))
+    assert weighted_auc(zero, [3, 2]).hex() == exact_auc(
+        [(0.0, True)] * 3 + [(-0.0, False)] * 2).hex()
+
+
+def test_cached_auc_empty_directional_subset():
+    from tests.unit.test_live_direction_estimator_v1_phase8 import N, row
+
+    stage = _development()
+    phases = tuple(replace(phase, records=tuple(
+        row(symbol=record.prediction.physical_symbol,
+            t=record.prediction.prediction_origin, phase=phase.phase_id, truth=N)
+        for record in phase.records)) for phase in stage.phases)
+    stage = replace(stage, phases=phases)
+    indexed = index_registered_vector(stage)
+    draws = {phase.phase_id: (0, 1, 1, 2) for phase in stage.phases}
+    assert _bits(registered_vector_only(indexed, draws, auc_index=index_auc_vector(indexed))) == (
+        _bits(registered_vector_only(indexed, draws)))
 
 
 def test_development_registered_family_includes_all_fold_statistics():
@@ -108,10 +203,13 @@ def test_registered_vector_matches_full_stage_for_duplicate_draws_and_missing():
     stage = replace(stage, phases=(replace(phase, records=(unavailable, *phase.records[1:])),
                                    *stage.phases[1:]))
     indexed = index_registered_vector(stage)
+    auc = index_auc_vector(indexed)
     for seed_offset in (0, 1, 2):
         draws = {phase.phase_id: (seed_offset % 3, 1, 1, 2, 0)
                  for phase in stage.phases}
         assert _bits(registered_vector_only(indexed, draws)) == _bits(
+            compute_stage(stage, draws=draws).registered_vector)
+        assert _bits(registered_vector_only(indexed, draws, auc_index=auc)) == _bits(
             compute_stage(stage, draws=draws).registered_vector)
 
 
@@ -193,6 +291,9 @@ def test_registered_vector_exact_with_probability_ties_and_undefined_auc():
     stage = replace(stage, phases=tuple(phases))
     draws = {phase.phase_id: (0, 0, 1, 2) for phase in stage.phases}
     assert _bits(registered_vector_only(index_registered_vector(stage), draws)) == _bits(
+        compute_stage(stage, draws=draws).registered_vector)
+    indexed = index_registered_vector(stage)
+    assert _bits(registered_vector_only(indexed, draws, auc_index=index_auc_vector(indexed))) == _bits(
         compute_stage(stage, draws=draws).registered_vector)
 
 

@@ -236,7 +236,8 @@ def index_registered_vector(stage: StageEvidence) -> RegisteredVectorIndex:
 
 
 def registered_vector_only(index: RegisteredVectorIndex,
-                           draws: Mapping[str, tuple[int, ...]]) -> dict[str, float | None]:
+                           draws: Mapping[str, tuple[int, ...]], *,
+                           auc_index=None) -> dict[str, float | None]:
     """Compute the frozen vector without pooled, temporal or leave-one-out diagnostics."""
     stage = index.stage
     cells = {}
@@ -245,8 +246,11 @@ def registered_vector_only(index: RegisteredVectorIndex,
         if any(not 0 <= i < len(positions) for i in selected):
             raise ValueError("draw index outside scheduled grid")
         for symbol_index, symbol in enumerate(SYMBOLS):
+            cached = (auc_index.values(phase.phase_id, symbol, selected, len(positions))
+                      if auc_index is not None else None)
             cells[phase.phase_id, symbol] = cell_registered_metrics(
-                row for i in selected for row in positions[i][symbol_index])
+                (row for i in selected for row in positions[i][symbol_index]),
+                cached_aucs=cached)
     phase_ids = tuple(phase.phase_id for phase in stage.phases)
     by_phase = {phase_id: _aggregate([cells[phase_id, symbol] for symbol in SYMBOLS])
                 for phase_id in phase_ids}
