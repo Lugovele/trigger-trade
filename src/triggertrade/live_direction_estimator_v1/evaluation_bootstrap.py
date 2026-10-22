@@ -5,10 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import ceil, isfinite, sqrt
 from typing import Callable, Mapping
+from pathlib import Path
+from hashlib import sha256
+from json import dumps, loads
+import os
+import stat
+import time
+from uuid import uuid4
 
 import numpy as np
 
-from .evaluation_stage import StageEvidence, compute_stage
+from .evaluation_stage import (StageEvidence, compute_stage, index_registered_vector,
+                               registered_vector_only)
 
 SEED = 20261017
 PRIMARY_BLOCK = 2016
@@ -134,17 +142,133 @@ class BootstrapResult:
     evidence_mode: str = "SYNTHETIC_FIXTURE"
 
 
-def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
-               replicate_count: int) -> BootstrapResult:
-    """Private small-fixture seam; production wrapper below freezes all settings."""
-    from hashlib import sha256
-    from json import dumps
+CHECKPOINT_INTERVAL = 250
+CHECKPOINT_SCHEMA = 1
 
+
+def _guard_checkpoint_path(path: Path) -> None:
+    for component in (path, *path.parents):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if (component.is_symlink() or getattr(info, "st_file_attributes", 0) &
+                getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+            raise ValueError(f"redirected checkpoint path: {component}")
+
+
+def _checkpoint_payload(path: Path, identity: Mapping[str, str]) -> dict | None:
+    _guard_checkpoint_path(path)
+    files = sorted(path.glob("checkpoint-*.json"))
+    if not files:
+        return None
+    valid_payloads = []
+    for file in files:
+        _guard_checkpoint_path(file)
+        try:
+            wrapper = loads(file.read_bytes())
+            payload = wrapper["payload"]
+            valid = (wrapper["sha256"] == sha256(dumps(payload, sort_keys=True,
+                    separators=(",", ":")).encode()).hexdigest() and
+                    payload["schema"] == CHECKPOINT_SCHEMA and
+                    payload["identity"] == identity and
+                    isinstance(payload["length_index"], int) and
+                    isinstance(payload["completed"], int) and
+                    isinstance(payload["vectors"], list) and
+                    isinstance(payload["lengths"], list) and
+                    0 <= payload["length_index"] < len(payload["lengths"]) and
+                    payload["lengths"][payload["length_index"]] == payload["length"] and
+                    isinstance(payload["replicate_count"], int) and
+                    0 <= payload["completed"] <= payload["replicate_count"] and
+                    len(payload["vectors"]) == payload["completed"] and
+                    isinstance(payload["completed_schemes"], dict) and
+                    isinstance(payload["draw_hashes"], dict) and
+                    all(isinstance(vector, dict) and all(
+                        value is None or isinstance(value, (int, float)) and isfinite(value)
+                        for value in vector.values()) for vector in payload["vectors"]))
+        except (KeyError, TypeError, IndexError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError(f"invalid or incompatible bootstrap checkpoint: {file}")
+        valid_payloads.append(payload)
+    return max(valid_payloads, key=lambda item: (item["length_index"], item["completed"]))
+
+
+def _publish_checkpoint(path: Path, payload: dict) -> None:
+    _guard_checkpoint_path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    encoded = dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    wrapper = dumps({"payload": payload, "sha256": sha256(encoded).hexdigest()},
+                    sort_keys=True, separators=(",", ":")).encode()
+    target = path / (f"checkpoint-{payload['length_index']:02d}-"
+                     f"{payload['completed']:05d}.json")
+    if target.exists():
+        if target.read_bytes() != wrapper:
+            raise ValueError("checkpoint successor conflicts with committed checkpoint")
+        return
+    temporary = path / (".checkpoint-incomplete-" + uuid4().hex)
+    _guard_checkpoint_path(target)
+    _guard_checkpoint_path(temporary)
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(wrapper)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
+            try:
+                temporary.rename(target)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (2 ** attempt))
+        # Retain the predecessor until the successor is fully durable, then
+        # bound checkpoint storage to the newest two committed generations.
+        generations = sorted(path.glob("checkpoint-*.json"))
+        for old in generations[:-2]:
+            try:
+                old.unlink()
+            except OSError:
+                # The new generation is durable; a sharing conflict may leave
+                # an extra predecessor for a later checkpoint to rotate.
+                pass
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _draw(stage: StageEvidence, length: int, generator, index_hash):
+    draws = {}
+    for phase in stage.phases:
+        selected = moving_block_indices(len(phase.positions), length,
+            lambda m: randint_raw(generator.random_raw, m))
+        if selected is None:
+            raise ValueError("NOT_ESTIMABLE: nominal phase shorter than registered block")
+        draws[phase.phase_id] = selected
+        index_hash.update(dumps((phase.phase_id, selected), separators=(",", ":")).encode())
+    return draws
+
+
+def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
+               replicate_count: int, checkpoint_dir: Path | None = None,
+               identity: Mapping[str, str] | None = None,
+               progress: Callable[[int, int, int], None] | None = None,
+               checkpoint_interval: int = CHECKPOINT_INTERVAL) -> BootstrapResult:
+    """Private small-fixture seam; production wrapper below freezes all settings."""
     observed = compute_stage(stage).registered_vector
+    indexed = index_registered_vector(stage)
+    if checkpoint_dir is not None and (not identity or checkpoint_interval < 1):
+        raise ValueError("checkpoint requires identity and positive interval")
+    saved = _checkpoint_payload(checkpoint_dir, identity) if checkpoint_dir else None
+    if saved and (saved["lengths"] != list(lengths) or
+                  saved["replicate_count"] != replicate_count):
+        raise ValueError("checkpoint sampling contract mismatch")
     by_block = {}
     raw_vectors = {}
     draw_hashes = {}
-    for length in lengths:
+    for length_index, length in enumerate(lengths):
         if any(len(phase.positions) < length for phase in stage.phases):
             raw_vectors[length] = ()
             by_block[length] = SimultaneousBands(None, {
@@ -155,16 +279,43 @@ def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
         generator = _pcg64()  # Fresh stream for each (H,stage,length).
         vectors = []
         index_hash = sha256()
-        for _ in range(replicate_count):
-            draws = {}
-            for phase in stage.phases:  # F1,...,F5 order is validated by StageEvidence.
-                selected = moving_block_indices(len(phase.positions), length,
-                    lambda m: randint_raw(generator.random_raw, m))
-                if selected is None:
-                    raise ValueError("NOT_ESTIMABLE: nominal phase shorter than registered block")
-                draws[phase.phase_id] = selected
-                index_hash.update(dumps((phase.phase_id, selected), separators=(",", ":")).encode())
-            vectors.append(compute_stage(stage, draws=draws).registered_vector)
+        start = 0
+        if saved and length_index < saved["length_index"]:
+            # Completed earlier scheme is retained in the successor checkpoint.
+            vectors = saved["completed_schemes"][str(length)]
+            raw_vectors[length] = tuple(vectors)
+            by_block[length] = simultaneous_bands(observed, raw_vectors[length])
+            draw_hashes[length] = saved["draw_hashes"][str(length)]
+            continue
+        if saved and length_index == saved["length_index"]:
+            start = saved["completed"]
+            if not 0 <= start <= replicate_count or len(saved["vectors"]) != start:
+                raise ValueError("checkpoint replicate count mismatch")
+            vectors = saved["vectors"]
+            # hashlib state is deliberately reconstructed from the exact draw stream.
+            for _ in range(start):
+                _draw(stage, length, generator, index_hash)
+            if (index_hash.hexdigest() != saved["draw_sha256"] or
+                    generator.state != saved["rng_state"]):
+                raise ValueError("checkpoint RNG or draw continuity mismatch")
+        for replicate in range(start, replicate_count):
+            draws = _draw(stage, length, generator, index_hash)
+            vectors.append(registered_vector_only(indexed, draws))
+            completed = replicate + 1
+            if checkpoint_dir and (completed % checkpoint_interval == 0 or
+                                   completed == replicate_count):
+                _publish_checkpoint(checkpoint_dir, {
+                    "schema": CHECKPOINT_SCHEMA, "identity": dict(identity),
+                    "lengths": list(lengths), "replicate_count": replicate_count,
+                    "length_index": length_index, "length": length,
+                    "completed": completed, "rng_state": generator.state,
+                    "vectors": vectors, "draw_sha256": index_hash.hexdigest(),
+                    "completed_schemes": {str(key): value for key, value in raw_vectors.items()},
+                    "draw_hashes": {str(key): value for key, value in draw_hashes.items()},
+                })
+            if progress:
+                progress(length, completed, (completed // checkpoint_interval * checkpoint_interval
+                                             if checkpoint_dir else 0))
         raw_vectors[length] = tuple(vectors)
         by_block[length] = simultaneous_bands(observed, raw_vectors[length])
         draw_hashes[length] = index_hash.hexdigest()
@@ -173,10 +324,13 @@ def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
                            raw_vectors, draw_hashes)
 
 
-def registered_bootstrap(stage: StageEvidence) -> BootstrapResult:
+def registered_bootstrap(stage: StageEvidence, *, checkpoint_dir: Path | None = None,
+                         identity: Mapping[str, str] | None = None,
+                         progress: Callable[[int, int, int], None] | None = None) -> BootstrapResult:
     """Production contract has no caller-configurable seed, lengths or replicate count."""
     from dataclasses import replace
     if not stage.registered_grid_complete:
         raise ValueError("registered bootstrap requires complete scheduled stage grid")
     return replace(_bootstrap(stage, lengths=(PRIMARY_BLOCK, SENSITIVITY_BLOCK),
-                              replicate_count=REPLICATES), evidence_mode="REGISTERED")
+                              replicate_count=REPLICATES, checkpoint_dir=checkpoint_dir,
+                              identity=identity, progress=progress), evidence_mode="REGISTERED")

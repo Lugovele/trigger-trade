@@ -447,3 +447,77 @@ def cell_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
     return CellMetrics(len(rows), values, confusion, bins, confidence_bins,
                        len(selected), len(selected) / len(directional) if directional else None,
                        _mean(selected_benefits) if selected else None)
+
+
+def cell_registered_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
+    """Frozen cell arithmetic limited to fields consumed by the registered vector.
+
+    Each retained expression and input order matches cell_metrics. In particular,
+    AUC still uses exact_auc's score ordering and exact tie grouping.
+    """
+    rows = [row for row in records if row.matched]
+    values: dict[str, float | None] = {}
+    if not rows:
+        return CellMetrics(0, values, {}, {}, (), 0, None, None)
+    for method in ("V1", "B1", "B3"):
+        states = [row.prediction.calibrated if method == "V1" else
+                  getattr(row.prediction, method.lower()) for row in rows]
+        losses = [-state.log_probabilities[CLASS_INDEX[row.truth.canonical_class]]
+                  for row, state in zip(rows, states)]
+        values[f"{method}.ll"] = _mean(losses)
+        components = [[(state.probabilities[ci] - (row.truth.canonical_class == cls)) ** 2
+                       for ci, cls in enumerate(CLASSES)] for row, state in zip(rows, states)]
+        for ci, cls in enumerate(CLASSES):
+            values[f"{method}.bs.{cls}"] = _mean(component[ci] for component in components)
+        values[f"{method}.bs"] = _mean(sum(component) for component in components)
+        if method in {"V1", "B3"}:
+            for ci, cls in enumerate(CLASSES):
+                scores = [(state.log_probabilities[ci], row.truth.canonical_class == cls)
+                          for row, state in zip(rows, states)]
+                values[f"{method}.auc.{cls}"] = exact_auc(scores)
+            values[f"{method}.macro_auc"] = _mean(values[f"{method}.auc.{cls}"] for cls in CLASSES)
+    directional = [row for row in rows if row.truth.canonical_class in (L, S)]
+    for method in ("V1", "B1", "B3"):
+        states = [row.prediction.calibrated if method == "V1" else
+                  getattr(row.prediction, method.lower()) for row in directional]
+        pieces = [side_values(state, row.truth.canonical_class) for state, row in zip(states, directional)]
+        values[f"{method}.side_ll"] = _mean(piece[0] for piece in pieces)
+        if method in {"V1", "B3"}:
+            values[f"{method}.side_error"] = _mean(float(piece[2] != row.truth.canonical_class)
+                                                     for piece, row in zip(pieces, directional))
+        if method == "V1":
+            values[f"{method}.side_auc"] = exact_auc((piece[3], row.truth.canonical_class == L)
+                                                           for piece, row in zip(pieces, directional))
+    for baseline in ("B1", "B3"):
+        for metric in ("ll", "bs", "side_ll"):
+            a, b = values[f"{baseline}.{metric}"], values[f"V1.{metric}"]
+            values[f"delta_{metric}.{baseline}"] = a - b if a is not None and b is not None else None
+        for cls in CLASSES:
+            values[f"delta_bs.{baseline}.{cls}"] = (
+                values[f"{baseline}.bs.{cls}"] - values[f"V1.bs.{cls}"])
+    values["delta_macro_auc.B3"] = (values["V1.macro_auc"] - values["B3.macro_auc"]
+                                     if values["V1.macro_auc"] is not None and
+                                     values["B3.macro_auc"] is not None else None)
+    for cls in CLASSES:
+        values[f"auc_excess.{cls}"] = (values[f"V1.auc.{cls}"] - 0.5
+                                        if values[f"V1.auc.{cls}"] is not None else None)
+    values["side_auc_excess"] = (values["V1.side_auc"] - 0.5
+                                  if values["V1.side_auc"] is not None else None)
+    values["forced_side_benefit"] = (values["B3.side_error"] - values["V1.side_error"]
+                                      if directional else None)
+    selected = [row for row in directional if row.prediction.calibrated.hard_class in (L, S)]
+    selected_benefits = [float(side_values(row.prediction.b3, row.truth.canonical_class)[2]
+                               != row.truth.canonical_class) -
+                         float(row.prediction.calibrated.hard_class != row.truth.canonical_class)
+                         for row in selected]
+    values["selected_incidence_benefit"] = (sum(selected_benefits) / len(directional)
+                                               if directional else None)
+    bins = {cls: _bins(rows, class_index=ci) for ci, cls in enumerate(CLASSES)}
+    r = 0.0
+    for cls in CLASSES:
+        r += sum(b.count / len(rows) * b.signed_residual ** 2 for b in bins[cls] if b.count)
+    for baseline in ("B1", "B3"):
+        values[f"gamma.{baseline}"] = values[f"delta_bs.{baseline}"] - r
+    return CellMetrics(len(rows), values, {}, {}, (), len(selected),
+                       len(selected) / len(directional) if directional else None,
+                       _mean(selected_benefits) if selected else None)

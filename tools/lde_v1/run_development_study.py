@@ -67,8 +67,10 @@ from triggertrade.live_direction_estimator_v1.report_only_status import seal_rep
 from triggertrade.live_direction_estimator_v1.evaluation_metrics import (
     ProbabilityState, SealedPrediction, JoinedTruth, EvaluationRecord, hard_class,
 )
-from triggertrade.live_direction_estimator_v1.evaluation_stage import PhaseGrid, StageEvidence, compute_stage
-from triggertrade.live_direction_estimator_v1.evaluation_bootstrap import registered_bootstrap
+from triggertrade.live_direction_estimator_v1.evaluation_stage import PhaseGrid, StageEvidence, StageMetrics, compute_stage
+from triggertrade.live_direction_estimator_v1.evaluation_bootstrap import (
+    registered_bootstrap, _checkpoint_payload, PRIMARY_BLOCK, SENSITIVITY_BLOCK, REPLICATES,
+)
 from triggertrade.live_direction_estimator_v1.evaluation_decision import StageDossier, decide_horizon
 from triggertrade.live_direction_estimator_v1.evaluation_coverage import coverage_report
 from triggertrade.live_direction_estimator_v1.stability_diagnostics import symbol_time_report
@@ -82,6 +84,8 @@ EARLY_ORIGIN = datetime(2024, 10, 3, tzinfo=UTC)
 FEATURE_STOP = H1_START  # Exclusive: retain the final purge rows for manifest accounting.
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}[0-9]{6}Z_[0-9a-f]{8}\Z")
 PRODUCER_RUN_ID = "20261018T112509949034Z_a4936aa1"
+INCIDENT_RUN_ID = "20261021T133504310154Z_d3aec0a3"
+INCIDENT_REVISION = "d3aec0a333ddf78e84b2ef625c00d3064780b0db"
 PRODUCER_REVISION = "a4936aa118f66659a8c89e86a3f714655bb7c293"
 PRODUCER_ENVIRONMENT_SHA256 = "54eaf648c7b55d1f74796549aeda4479bb0017e4a32534b252953b802eef0ca2"
 PRODUCER_FEATURE_SHA256 = "489e73111eb9e004d793b6fb883c54691765391be025a5cc9182e1442f588297"
@@ -581,16 +585,40 @@ def _write_progress_locked() -> None:
     if _ACTIVE_PROGRESS is None:
         return
     _ACTIVE_PROGRESS["heartbeat"] = iso(datetime.now(UTC))
+    if isinstance(_ACTIVE_PROGRESS.get("bootstrap"), dict):
+        _ACTIVE_PROGRESS["bootstrap"]["last_heartbeat"] = _ACTIVE_PROGRESS["heartbeat"]
     path = RUN_ROOT / _ACTIVE_PROGRESS["run_id"] / "progress.json"
     temporary = path.with_name(".progress-incomplete-" + uuid4().hex)
-    temporary.write_text(canonical_json(_ACTIVE_PROGRESS), encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(canonical_json(_ACTIVE_PROGRESS), encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                _ACTIVE_PROGRESS["monitoring_error"] = None
+                return
+            except PermissionError as exc:
+                if attempt == 4:
+                    _ACTIVE_PROGRESS["monitoring_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                    return
+                time.sleep(0.05 * (2 ** attempt))
+    except OSError as exc:
+        _ACTIVE_PROGRESS["monitoring_error"] = f"{type(exc).__name__}: {exc}"[:500]
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _progress_heartbeat() -> None:
     while _ACTIVE_PROGRESS is not None:
-        with _PROGRESS_LOCK:
-            _write_progress_locked()
+        try:
+            with _PROGRESS_LOCK:
+                _write_progress_locked()
+        except OSError as exc:
+            with _PROGRESS_LOCK:
+                if _ACTIVE_PROGRESS is not None:
+                    _ACTIVE_PROGRESS["monitoring_error"] = f"{type(exc).__name__}: {exc}"[:500]
         threading.Event().wait(15)
 
 
@@ -603,11 +631,31 @@ def _record_stage_failure(phase: str, key: str, exc: Exception) -> None:
             _write_progress_locked()
 
 
-def _progress_is_live(progress: dict) -> bool:
+def _process_creation_token(pid: int) -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    kernel = ctypes.windll.kernel32
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
     try:
-        stamp = datetime.fromisoformat(progress["heartbeat"].replace("Z", "+00:00"))
+        creation = ctypes.c_ulonglong()
+        exit_time = ctypes.c_ulonglong()
+        kernel_time = ctypes.c_ulonglong()
+        user_time = ctypes.c_ulonglong()
+        if not kernel.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_time),
+                                      ctypes.byref(kernel_time), ctypes.byref(user_time)):
+            return None
+        return creation.value
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _progress_process_alive(progress: dict) -> bool:
+    try:
         pid = int(progress["runner_pid"])
-        if pid <= 0 or datetime.now(UTC) - stamp > timedelta(seconds=45):
+        if pid <= 0:
             return False
         if os.name == "nt":
             import ctypes
@@ -617,13 +665,36 @@ def _progress_is_live(progress: dict) -> bool:
                 return False
             try:
                 code = ctypes.c_ulong()
-                return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+                alive = bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+                return alive and progress.get("process_creation_token") == _process_creation_token(pid)
             finally:
                 kernel.CloseHandle(handle)
         os.kill(pid, 0)
         return True
     except (KeyError, TypeError, ValueError, OSError):
         return False
+
+
+def _progress_is_live(progress: dict) -> bool:
+    try:
+        stamp = datetime.fromisoformat(progress["heartbeat"].replace("Z", "+00:00"))
+        return (datetime.now(UTC) - stamp <= timedelta(seconds=45) and
+                _progress_process_alive(progress))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _execution_status(*, complete: bool, failed: bool, heartbeat_fresh: bool,
+                      process_alive: bool) -> str:
+    if complete:
+        return "COMPLETED_COMPUTATION"
+    if failed:
+        return "EXPLICIT_COMPUTATION_FAILURE"
+    if heartbeat_fresh:
+        return "RUNNING"
+    if process_alive:
+        return "RUNNING_MONITORING_STALE"
+    return "INTERRUPTED_INCOMPLETE"
 
 
 def _wire(value):
@@ -800,9 +871,134 @@ def _public_stage_plan(plan: dict) -> dict:
             "first_compute_stage": plan["first_compute_stage"]}
 
 
+def _final_generation_ast(source: bytes) -> str:
+    module = ast.parse(source.decode("utf-8"))
+    function = next((node for node in module.body if isinstance(node, ast.FunctionDef)
+                     and node.name == "_assemble_staged_fold"), None)
+    if function is None:
+        raise DevelopmentInputError("final-fold generation function missing")
+    start = next((i for i, node in enumerate(function.body) if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "joined" for t in node.targets)), None)
+    # The first assignment is tuple-unpacking: joined, manifests = _fold_rows(...).
+    start = next((i for i, node in enumerate(function.body) if isinstance(node, ast.Assign)
+                  and isinstance(node.value, ast.Call) and
+                  isinstance(node.value.func, ast.Name) and node.value.func.id == "_fold_rows"), start)
+    end = next((i for i, node in enumerate(function.body) if isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call) and
+                isinstance(node.value.func, ast.Name) and node.value.func.id == "_sealed_write"), None)
+    if start is None or end is None or end <= start:
+        raise DevelopmentInputError("final-fold generation boundary changed")
+    return digest(tuple(ast.dump(node, include_attributes=False)
+                        for node in function.body[start:end + 1]))
+
+
+def _final_fold_code_contract(revision: str) -> str:
+    runner = _git_bytes(revision, "tools/lde_v1/run_development_study.py")
+    metric_source = _git_bytes(revision,
+        "src/triggertrade/live_direction_estimator_v1/evaluation_metrics.py")
+    metric_module = ast.parse(metric_source.decode("utf-8"))
+    record_types = ("ProbabilityState", "SealedPrediction", "JoinedTruth", "EvaluationRecord")
+    record_ast = tuple(ast.dump(next(node for node in metric_module.body
+        if isinstance(node, ast.ClassDef) and node.name == name), include_attributes=False)
+        for name in record_types)
+    return digest((tuple((path, sha256(_git_bytes(revision, path)).hexdigest())
+                         for path in (*PRIMARY_CODE_FILES,
+                                      "src/triggertrade/live_direction_estimator_v1/comparator.py",
+                                      "src/triggertrade/live_direction_estimator_v1/rolling_shadow.py")),
+                   _selected_ast(metric_source, ("hard_class",)), record_ast,
+                   _selected_ast(runner, ("_wire", "_fold_rows", "_probability_state",
+                                          "_evaluation_record")),
+                   _final_generation_ast(runner)))
+
+
+def _verify_final_fold_worktree(revision: str) -> None:
+    metrics_path = "src/triggertrade/live_direction_estimator_v1/evaluation_metrics.py"
+    committed_metrics = _git_bytes(revision, metrics_path)
+    working_metrics = (REPO / metrics_path).read_bytes()
+    for source in (committed_metrics, working_metrics):
+        ast.parse(source.decode("utf-8"))
+    def semantic_metrics(source: bytes) -> str:
+        module = ast.parse(source.decode("utf-8"))
+        names = ("ProbabilityState", "SealedPrediction", "JoinedTruth", "EvaluationRecord")
+        return digest((_selected_ast(source, ("hard_class",)), tuple(
+            ast.dump(next(node for node in module.body if isinstance(node, ast.ClassDef)
+                          and node.name == name), include_attributes=False) for name in names)))
+    if semantic_metrics(committed_metrics) != semantic_metrics(working_metrics):
+        raise DevelopmentInputError("working final-fold record semantics differ from committed revision")
+    path = "src/triggertrade/live_direction_estimator_v1/rolling_shadow.py"
+    if (REPO / path).read_bytes().replace(b"\r\n", b"\n") != _git_bytes(revision, path):
+        raise DevelopmentInputError("working final-fold shadow code differs from committed revision")
+
+
+def _authenticate_final_fold_import(*, source_run: str, current_revision: str,
+                                    primary_plan: dict, comparator_plan: dict) -> dict:
+    if source_run != INCIDENT_RUN_ID:
+        raise DevelopmentInputError("final-fold import source is not the registered incident run")
+    if not primary_plan or not comparator_plan:
+        raise DevelopmentInputError("final-fold import requires authenticated primary/comparator reuse")
+    if any((60, fold.fit_id) not in primary_plan or (60, fold.fit_id) not in comparator_plan
+           for fold in FOLDS):
+        raise DevelopmentInputError("all five E60 parent stages must be authenticated")
+    _verify_final_fold_worktree(current_revision)
+    status = _status(source_run)  # Authenticates payload hashes, seals, parents and ledger.
+    source_dir = RUN_ROOT / source_run
+    manifest = _read_json(source_dir / "run_manifest.json")
+    revision = manifest["plan"]["source_revision"]
+    if revision != INCIDENT_REVISION:
+        raise DevelopmentInputError("incident source revision mismatch")
+    if (manifest["plan"]["spec_sha256"] != _file_sha256(SPEC) or
+            manifest["historical_source_manifest_sha256"] != SOURCE_SHA256 or
+            manifest["canonical_release_manifest_sha256"] != RELEASE_SHA256):
+        raise DevelopmentInputError("incident frozen spec or source identity mismatch")
+    if _final_fold_code_contract(revision) != _final_fold_code_contract(current_revision):
+        raise DevelopmentInputError("final-fold computational compatibility mismatch")
+    result = {}
+    for fold in FOLDS:
+        key = (60, fold.fit_id)
+        name = f"E60_{fold.fit_id}.json.gz"
+        source = source_dir / name
+        seal_path = source.with_name(name + ".seal.json")
+        if name not in status["hash_verified_files"]:
+            raise DevelopmentInputError(f"incident final fold absent: {name}")
+        if _file_sha256(source) != status["hash_verified_files"][name]:
+            raise DevelopmentInputError("incident final-fold source hash changed")
+        seal = _read_json(seal_path)
+        parents = seal.get("parents", {})
+        if (parents.get("primary_stage") != primary_plan[key]["producer_artifact_sha256"] or
+                parents.get("comparator_stage") != comparator_plan[key]["producer_artifact_sha256"]):
+            raise DevelopmentInputError("incident final-fold parent differs from reused stages")
+        output = json.loads(gzip.decompress(source.read_bytes()))
+        if (output.get("horizon") != 60 or output.get("fit_id") != fold.fit_id or
+                output.get("parents") != parents or not isinstance(output.get("records"), list)):
+            raise DevelopmentInputError("incident final-fold payload structure mismatch")
+        expected_count = int((fold.score.nominal_end - fold.score.nominal_start - 2 * PURGE)
+                             / timedelta(minutes=5)) * len(SYMBOLS)
+        if len(output["records"]) != expected_count:
+            raise DevelopmentInputError("incident final-fold grid size mismatch")
+        seen = set()
+        for record in output["records"]:
+            prediction = record.get("prediction", {})
+            record_key = (prediction.get("prediction_origin"),
+                          prediction.get("physical_symbol"), prediction.get("horizon_minutes"))
+            if (prediction.get("phase_id") != fold.fit_id or
+                    record_key[1] not in SYMBOLS or record_key[2] != 60 or record_key in seen):
+                raise DevelopmentInputError("incident final-fold record identity mismatch")
+            seen.add(record_key)
+        result[key] = {"kind": "FINAL_FOLD", "horizon": 60, "fit_id": fold.fit_id,
+                       "producer_run_id": source_run, "producer_source_revision": revision,
+                       "producer_artifact_sha256": status["hash_verified_files"][name],
+                       "producer_seal_sha256": _file_sha256(seal_path),
+                       "producer_payload_parents": parents,
+                       "compatibility_identity": _final_fold_code_contract(current_revision),
+                       "producer_artifact_path": str(source),
+                       "producer_seal_path": str(seal_path)}
+    return result
+
+
 def dry_run(*, reuse_features_from_run: str | None = None,
             reuse_primary_from_run: str | None = None,
-            reuse_comparators_from_run: str | None = None) -> dict:
+            reuse_comparators_from_run: str | None = None,
+            reuse_e60_final_folds_from_run: str | None = None) -> dict:
     env, _ = _preflight()
     plan = _plan(env)
     reuse = None
@@ -816,10 +1012,17 @@ def dry_run(*, reuse_features_from_run: str | None = None,
     stage_plan = _planned_stage_reuse(
         env=env, feature_sha=PRODUCER_FEATURE_SHA256 if reuse else "",
         primary_run=reuse_primary_from_run, comparator_run=reuse_comparators_from_run)
+    final_plan = (_authenticate_final_fold_import(
+        source_run=reuse_e60_final_folds_from_run, current_revision=env.source_revision,
+        primary_plan=stage_plan["primary"], comparator_plan=stage_plan["comparators"])
+        if reuse_e60_final_folds_from_run else {})
     proposed = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ") + "_" + env.source_revision[:8]
     return {"mode": "DRY_RUN", "plan": plan,
             "would_create": str(RUN_ROOT / proposed),
             "feature_reuse": reuse, "stage_reuse": _public_stage_plan(stage_plan),
+            "e60_final_fold_reuse": {f"E{h} {fit}": {k: v for k, v in evidence.items()
+                if k not in {"producer_artifact_path", "producer_seal_path"}}
+                for (h, fit), evidence in final_plan.items()},
             "permanent_ledger_entries": 0, "model_fits": 0}
 
 
@@ -1311,6 +1514,7 @@ def _stage_seal_path(run_id: str, horizon: int, stage: str) -> Path:
         fit_id = stage.removesuffix("_COMPARATOR")
         return _comparator_stage_dir(run_dir, horizon, fit_id) / "seal.json"
     name = (f"E{horizon}_development_dossier.json.gz" if stage == "DOSSIER"
+            else f"E{horizon}_evaluation.json.gz" if stage == "EVALUATION"
             else f"E{horizon}_{stage}.json.gz")
     return run_dir / (name + ".seal.json")
 
@@ -1862,11 +2066,12 @@ def _assemble_staged_fold(*, run_dir: Path, env, runner_sha: str, feature_path: 
         _comparator_stage_dir(run_dir, horizon, fold.fit_id), job=comparator_job)
     parents = {**base_parents, "primary_stage": primary_sha,
                "comparator_stage": comparator_sha}
-    existing = _sealed_read(path, parents=parents)
+    effective_parents, imported = _effective_stage_parents(path, parents)
+    existing = _sealed_read(path, parents=effective_parents)
     if existing is not None:
         output = json.loads(gzip.decompress(existing))
         if (output["horizon"] != horizon or output["fit_id"] != fold.fit_id or
-                output["parents"] != parents):
+                output["parents"] != (imported["producer_payload_parents"] if imported else parents)):
             raise DevelopmentInputError("resume fold identity mismatch")
         positions = tuple(fold.score.nominal_start + PURGE + i * timedelta(minutes=5)
                           for i in range(int((fold.score.nominal_end - PURGE -
@@ -1940,6 +2145,29 @@ def _assemble_staged_fold(*, run_dir: Path, env, runner_sha: str, feature_path: 
     return PhaseGrid(fold.fit_id, positions, tuple(records))
 
 
+def _publish_or_reuse_evaluation(*, run_dir: Path, horizon: int, stage: StageEvidence,
+                                 parents: dict[str, str]) -> tuple[dict, str]:
+    path = run_dir / f"E{horizon}_evaluation.json.gz"
+    payload = _sealed_read(path, parents=parents)
+    if payload is None:
+        metrics = compute_stage(stage)
+        coverage = coverage_report(stage)
+        symbol_time = symbol_time_report(stage)
+        evaluation = {"horizon": horizon, "stage": "D", "parents": parents,
+                      "metrics": _wire(metrics), "coverage": _wire(coverage),
+                      "symbol_time": _wire(symbol_time)}
+        payload = gzip.compress(canonical_json(evaluation).encode(), mtime=0)
+        artifact_sha = _sealed_write(path, payload, parents=parents)
+    else:
+        artifact_sha = sha256(payload).hexdigest()
+        evaluation = json.loads(gzip.decompress(payload))
+        if (evaluation.get("horizon") != horizon or evaluation.get("stage") != "D" or
+                evaluation.get("parents") != parents or
+                not all(key in evaluation for key in ("metrics", "coverage", "symbol_time"))):
+            raise DevelopmentInputError("durable evaluation structure mismatch")
+    return evaluation, artifact_sha
+
+
 def _finish_horizon(*, run_dir: Path, env, runner_sha: str, horizon: int,
                     phases: tuple[PhaseGrid, ...], feature_sha: str,
                     label_sha: str, pre_run_reference_sha: str | None = None) -> str:
@@ -1960,12 +2188,32 @@ def _finish_horizon(*, run_dir: Path, env, runner_sha: str, horizon: int,
     stage = StageEvidence(horizon, "D", phases, contract_mode="REGISTERED")
     if not stage.registered_grid_complete:
         raise DevelopmentInputError("registered development grid incomplete")
-    _log("E" + str(horizon), "evaluation start")
-    metrics = compute_stage(stage)
-    coverage = coverage_report(stage)
-    symbol_time = symbol_time_report(stage)
-    _log("E" + str(horizon), "evaluation complete; 10000x7d/14d bootstrap start")
-    uncertainty = registered_bootstrap(stage)
+    _log("E" + str(horizon), "evaluation start or authenticated reuse")
+    evaluation, evaluation_sha = _publish_or_reuse_evaluation(
+        run_dir=run_dir, horizon=horizon, stage=stage, parents=parents)
+    metrics = StageMetrics(**evaluation["metrics"])
+    _stage_ledger(env=env, run_id=run_dir.name, horizon=horizon,
+                  stage="EVALUATION", artifact_sha=evaluation_sha, parents=parents)
+    _log("E" + str(horizon), "evaluation durable; 10000x7d/14d bootstrap start")
+    bootstrap_identity = {"run_id": run_dir.name, "revision": env.source_revision,
+                          "spec": env.spec_sha256, "horizon": str(horizon),
+                          "evaluation_sha256": evaluation_sha, **parents}
+    started = time.monotonic()
+    def on_progress(length: int, completed: int, durable: int) -> None:
+        if _ACTIVE_PROGRESS is not None:
+            with _PROGRESS_LOCK:
+                _ACTIVE_PROGRESS["bootstrap"] = {
+                    "horizon": horizon, "block": "7d" if length == 2016 else "14d",
+                    "computed_replicates": completed, "durable_replicates": durable,
+                    "total_replicates": 10000,
+                    "elapsed_seconds": round(time.monotonic() - started, 1),
+                    "checkpoint_health": "VALID" if durable else "PENDING",
+                    "execution_status": "RUNNING",
+                    "last_heartbeat": _ACTIVE_PROGRESS.get("heartbeat")}
+                if completed % 25 == 0 or completed == 10000:
+                    _write_progress_locked()
+    uncertainty = registered_bootstrap(stage, checkpoint_dir=run_dir / f"E{horizon}_bootstrap_checkpoints",
+                                       identity=bootstrap_identity, progress=on_progress)
     _log("E" + str(horizon), "registered bootstrap complete")
     dossier = StageDossier(metrics, uncertainty)
     decision = decide_horizon(horizon_minutes=horizon, development=dossier,
@@ -1973,8 +2221,8 @@ def _finish_horizon(*, run_dir: Path, env, runner_sha: str, horizon: int,
                               prospective_coverage=None, prospective_target_sealed=False,
                               ledger_and_artifacts_sealed=False)
     output = {"horizon": horizon, "stage": "D", "parents": parents,
-              "metrics": _wire(metrics), "coverage": _wire(coverage),
-              "symbol_time": _wire(symbol_time), "uncertainty": _wire(uncertainty),
+              "metrics": evaluation["metrics"], "coverage": evaluation["coverage"],
+              "symbol_time": evaluation["symbol_time"], "uncertainty": _wire(uncertainty),
               "development_decision_trace": _wire(decision),
               "h1_governance_status": "CLEANLINESS_UNVERIFIED",
               "prospective_accept_claimed": False}
@@ -2059,6 +2307,7 @@ def _run(*, resume_id: str | None = None,
          reuse_features_from_run: str | None = None,
          reuse_primary_from_run: str | None = None,
          reuse_comparators_from_run: str | None = None,
+         reuse_e60_final_folds_from_run: str | None = None,
          comparator_workers: int = COMPARATOR_WORKERS_DEFAULT) -> dict:
     global _ACTIVE_PROGRESS
     _validate_worker_count(comparator_workers)
@@ -2081,6 +2330,10 @@ def _run(*, resume_id: str | None = None,
     stage_plan = _planned_stage_reuse(
         env=env, feature_sha=PRODUCER_FEATURE_SHA256 if reuse_evidence else "",
         primary_run=reuse_primary_from_run, comparator_run=reuse_comparators_from_run)
+    final_plan = (_authenticate_final_fold_import(
+        source_run=reuse_e60_final_folds_from_run, current_revision=env.source_revision,
+        primary_plan=stage_plan["primary"], comparator_plan=stage_plan["comparators"])
+        if reuse_e60_final_folds_from_run else {})
     manifest_reuse = ({key: value for key, value in reuse_evidence.items()
                        if key != "producer_artifact_path"}
                       if reuse_evidence is not None else
@@ -2095,6 +2348,11 @@ def _run(*, resume_id: str | None = None,
                          "feature_materialization": manifest_reuse}
     if reuse_primary_from_run is not None:
         expected_manifest["stage_reuse"] = _public_stage_plan(stage_plan)
+    if final_plan:
+        expected_manifest["final_fold_reuse"] = {f"E{h} {fit}": {
+            k: v for k, v in evidence.items() if k not in {
+                "producer_artifact_path", "producer_seal_path"}}
+            for (h, fit), evidence in final_plan.items()}
     if resume_id is None:
         RUN_ROOT.mkdir(parents=True, exist_ok=True)
         _guard_run_dir(run_dir)
@@ -2110,6 +2368,7 @@ def _run(*, resume_id: str | None = None,
             any(run_dir.glob(".features-import-incomplete-*"))):
         raise DevelopmentInputError("incomplete temporary stage present; manual audit required")
     _ACTIVE_PROGRESS = {"run_id": run_id, "runner_pid": os.getpid(),
+                        "process_creation_token": _process_creation_token(os.getpid()),
                         "worker_pids": [], "current_stage": "STARTING",
                         "last_progress_timestamp": iso(datetime.now(UTC)),
                         "heartbeat": iso(datetime.now(UTC))}
@@ -2180,6 +2439,16 @@ def _run(*, resume_id: str | None = None,
                 _feature_seal_parents(
                     feature_path, expected=dict(horizon_jobs[fold.fit_id].feature_parents),
                     artifact_sha=feature_sha)
+                reused_final = final_plan.get((horizon, fold.fit_id))
+                if reused_final is not None:
+                    destination = run_dir / f"E{horizon}_{fold.fit_id}.json.gz"
+                    fold_parents = _fold_parents(
+                        env=env, runner_sha=runner_sha, feature_sha=feature_sha,
+                        inputs=inputs, fold=fold, horizon=horizon,
+                        pre_run_reference_sha=pre_run_reference_sha)
+                    fold_parents.update(primary_stage=primary_hashes[fold.fit_id],
+                                        comparator_stage=comparator_results[(horizon, fold.fit_id)][1])
+                    _import_stage(reused_final, destination, fold_parents)
                 phase = _assemble_staged_fold(
                     run_dir=run_dir, env=env, runner_sha=runner_sha,
                     feature_path=feature_path, feature_sha=feature_sha, inputs=inputs,
@@ -2194,6 +2463,8 @@ def _run(*, resume_id: str | None = None,
                     pre_run_reference_sha=pre_run_reference_sha)
                 parents = {**parents, "primary_stage": primary_hashes[fold.fit_id],
                            "comparator_stage": comparator_results[(horizon, fold.fit_id)][1]}
+                parents = _effective_stage_parents(
+                    run_dir / f"E{horizon}_{fold.fit_id}.json.gz", parents)[0]
                 _stage_ledger(
                     env=env, run_id=run_id, horizon=horizon, stage=fold.fit_id,
                     artifact_sha=_file_sha256(run_dir / f"E{horizon}_{fold.fit_id}.json.gz"),
@@ -2247,6 +2518,10 @@ def _status(run_id: str) -> dict:
             raise DevelopmentInputError(f"corrupted run artifact: {artifact}")
         stages[artifact.name] = seal["sha256"]
         stage_seals[artifact.name] = seal
+    for path in run_dir.glob("E*.json.gz"):
+        if re.fullmatch(r"E(60|120)_(evaluation|development_dossier|F[1-5])\.json\.gz",
+                        path.name) and path.name not in stages:
+            raise DevelopmentInputError(f"incomplete stage publication: {path.name}")
     feature_materialization = manifest.get("feature_materialization", {})
     feature_names = [name for name in stages
                      if name.startswith("features_") and name.endswith(".jsonl.gz")]
@@ -2355,6 +2630,7 @@ def _status(run_id: str) -> dict:
     planned_reuse = manifest.get("stage_reuse", {})
     planned_primary = planned_reuse.get("primary", {})
     planned_comparators = planned_reuse.get("comparators", {})
+    planned_final = manifest.get("final_fold_reuse", {})
     current_entries = ExperimentLedger(LEDGER_ROOT).read_all()
     progress_path = run_dir / "progress.json"
     _reject_reparse_components(progress_path)
@@ -2420,16 +2696,38 @@ def _status(run_id: str) -> dict:
             if final_name in stages:
                 final_parents = {**base, "primary_stage": stages[primary_name],
                                  "comparator_stage": comparator_stages[comparator_name]}
-                if _sealed_read(run_dir / final_name, parents=final_parents,
+                effective, imported = _effective_stage_parents(run_dir / final_name,
+                                                                final_parents)
+                if imported is not None and imported != planned_final.get(key):
+                    raise DevelopmentInputError("final-fold import differs from run plan")
+                if imported is None and key in planned_final:
+                    raise DevelopmentInputError("planned final-fold import was generated")
+                if _sealed_read(run_dir / final_name, parents=effective,
                                 read_payload=False) is None:
                     raise DevelopmentInputError("final fold seal missing")
                 _verify_stage_ledger_existing(
                     entries=current_entries, run_id=run_id, horizon=horizon,
                     stage=fold.fit_id, artifact_sha=stages[final_name],
-                    parents=final_parents,
+                    parents=effective,
                     environment_sha=manifest["plan"]["environment_sha256"],
                     revision=manifest["plan"]["source_revision"])
     for horizon in (60, 120):
+        evaluation_name = f"E{horizon}_evaluation.json.gz"
+        if evaluation_name in stages:
+            evaluation_parents = stage_seals[evaluation_name].get("parents", {})
+            if (evaluation_parents.get("runner") != manifest["runner_sha256"] or
+                    evaluation_parents.get("environment") != manifest["plan"]["environment_sha256"] or
+                    evaluation_parents.get("canonical_label") != manifest["label_members"][str(horizon)] or
+                    evaluation_parents.get("folds") != digest(tuple(
+                        (fold.fit_id, stages[f"E{horizon}_{fold.fit_id}.json.gz"])
+                        for fold in FOLDS))):
+                raise DevelopmentInputError("durable evaluation parent mismatch")
+            _verify_stage_ledger_existing(
+                entries=current_entries, run_id=run_id, horizon=horizon,
+                stage="EVALUATION", artifact_sha=stages[evaluation_name],
+                parents=evaluation_parents,
+                environment_sha=manifest["plan"]["environment_sha256"],
+                revision=manifest["plan"]["source_revision"])
         dossier_name = f"E{horizon}_development_dossier.json.gz"
         if dossier_name not in stages:
             continue
@@ -2485,15 +2783,21 @@ def _status(run_id: str) -> dict:
                            "PENDING"),
                 "producer_run": comparator_import.get("producer_run_id"),
                 "artifact_sha": comparator_stages.get(comparator_name)}
-            final_state[key] = {"status": "GENERATED_CURRENT" if final_name in stages else
-                                "PENDING", "artifact_sha": stages.get(final_name)}
+            final_import = stage_seals.get(final_name, {}).get("imported", {})
+            final_state[key] = {"status": ("REUSED_AUTHENTICATED" if final_import else
+                                "GENERATED_CURRENT" if final_name in stages else "PENDING"),
+                                "artifact_sha": stages.get(final_name),
+                                "producer_run": final_import.get("producer_run_id")}
     dossiers = {f"E{h}": ("GENERATED_CURRENT" if
                 f"E{h}_development_dossier.json.gz" in stages else "PENDING")
                 for h in (60, 120)}
     active_phase = progress.get("phase")
     active_key = progress.get("phase_key")
     progress_live = _progress_is_live(progress) if progress else False
-    active_status = "FAILED" if progress.get("failed") or not progress_live else "RUNNING"
+    process_alive = _progress_process_alive(progress) if progress else False
+    active_status = ("FAILED" if progress.get("failed") else
+                     "RUNNING" if progress_live else
+                     "RUNNING_MONITORING_STALE" if process_alive else "INTERRUPTED_INCOMPLETE")
     if active_phase == "FEATURES" and feature_state["status"] == "PENDING":
         feature_state["status"] = active_status
     if active_phase == "PRIMARY" and active_key in primary_state and \
@@ -2505,16 +2809,22 @@ def _status(run_id: str) -> dict:
     if active_phase == "FINAL_FOLD" and active_key in final_state and \
             final_state[active_key]["status"] == "PENDING":
         final_state[active_key]["status"] = active_status
-    evaluation_state, bootstrap_state = dict(dossiers), dict(dossiers)
+    evaluation_state = {f"E{h}": ("GENERATED_CURRENT" if
+                        f"E{h}_evaluation.json.gz" in stages else dossiers[f"E{h}"])
+                        for h in (60, 120)}
+    bootstrap_state = dict(dossiers)
     if active_key in dossiers:
         if active_phase == "EVALUATION":
             evaluation_state[active_key] = active_status
         elif active_phase == "BOOTSTRAP":
-            evaluation_state[active_key] = "GENERATED_CURRENT"
+            if evaluation_state[active_key] != "GENERATED_CURRENT":
+                evaluation_state[active_key] = active_status
             bootstrap_state[active_key] = active_status
         elif active_phase == "DOSSIER":
-            evaluation_state[active_key] = "GENERATED_CURRENT"
-            bootstrap_state[active_key] = "GENERATED_CURRENT"
+            if evaluation_state[active_key] != "GENERATED_CURRENT":
+                evaluation_state[active_key] = active_status
+            if bootstrap_state[active_key] != "GENERATED_CURRENT":
+                bootstrap_state[active_key] = active_status
             if dossiers[active_key] == "PENDING":
                 dossiers[active_key] = active_status
     for failure_key in progress.get("stage_failures", {}):
@@ -2531,8 +2841,41 @@ def _status(run_id: str) -> dict:
             bootstrap_state[key] = "FAILED"
         elif phase == "DOSSIER" and key in dossiers:
             dossiers[key] = "FAILED"
-    completion_gate = (all(v["status"] == "GENERATED_CURRENT" for v in final_state.values())
+    completion_gate = (all(v["status"] in {"GENERATED_CURRENT", "REUSED_AUTHENTICATED"}
+                           for v in final_state.values())
                        and all(v == "GENERATED_CURRENT" for v in dossiers.values()))
+    checkpoint_status = {}
+    for horizon in (60, 120):
+        folder = run_dir / f"E{horizon}_bootstrap_checkpoints"
+        if not folder.exists():
+            checkpoint_status[f"E{horizon}"] = {"health": "ABSENT"}
+            continue
+        evaluation_name = f"E{horizon}_evaluation.json.gz"
+        if evaluation_name not in stages:
+            raise DevelopmentInputError("checkpoint lacks durable evaluation")
+        identity = {"run_id": run_id, "revision": manifest["plan"]["source_revision"],
+                    "spec": manifest["plan"]["spec_sha256"], "horizon": str(horizon),
+                    "evaluation_sha256": stages[evaluation_name],
+                    **stage_seals[evaluation_name]["parents"]}
+        try:
+            checkpoint = _checkpoint_payload(folder, identity)
+            if checkpoint and (checkpoint["lengths"] != [PRIMARY_BLOCK, SENSITIVITY_BLOCK] or
+                               checkpoint["replicate_count"] != REPLICATES):
+                raise ValueError("checkpoint sampling contract mismatch")
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise DevelopmentInputError(f"checkpoint integrity failure E{horizon}: {exc}") from exc
+        checkpoint_status[f"E{horizon}"] = ({"health": "VALID", "block": checkpoint["length"],
+            "durable_replicates": checkpoint["completed"]} if checkpoint else {"health": "ABSENT"})
+    execution_status = _execution_status(
+        complete=completion_gate,
+        failed=bool(progress.get("failed") or progress.get("stage_failures")),
+        heartbeat_fresh=progress_live, process_alive=process_alive)
+    if completion_gate:
+        decisions = [json.loads(gzip.decompress((run_dir /
+            f"E{h}_development_dossier.json.gz").read_bytes()))[
+                "development_decision_trace"]["decision"] for h in (60, 120)]
+        if any(decision == "REJECT" for decision in decisions):
+            execution_status = "STATISTICAL_ACCEPTANCE_FAILURE"
     return {"run_id": run_id, "environment_sha256": manifest["plan"]["environment_sha256"],
             "hash_verified_files": stages, "pre_run_ledger_entries": registrations,
             "hash_verified_comparator_stages": comparator_stages,
@@ -2541,7 +2884,8 @@ def _status(run_id: str) -> dict:
                 "feature_materialization_mode", "LEGACY_UNDECLARED"),
             "stage_status": {"features": feature_state, "primary": primary_state,
                              "comparators": comparator_state, "final_folds": final_state,
-                             "final_fold_count": sum(v["status"] == "GENERATED_CURRENT"
+                             "final_fold_count": sum(v["status"] in {"GENERATED_CURRENT",
+                                                                  "REUSED_AUTHENTICATED"}
                                                      for v in final_state.values()),
                              "evaluation": evaluation_state, "bootstrap": bootstrap_state,
                              "dossiers": dossiers,
@@ -2555,7 +2899,9 @@ def _status(run_id: str) -> dict:
                              "comparator_generated_count": sum(v["status"] == "GENERATED_CURRENT"
                                                                for v in comparator_state.values()),
                              "authoritative_completion_gate": completion_gate},
-            "process": {**progress, "alive_with_fresh_heartbeat": progress_live},
+            "process": {**progress, "alive_with_fresh_heartbeat": progress_live,
+                        "alive": process_alive, "execution_status": execution_status},
+            "checkpoints": checkpoint_status,
             "dossier_files_present_and_hashed": all(
                 f"E{h}_development_dossier.json.gz" in stages for h in (60, 120))}
 
@@ -2570,6 +2916,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reuse-features-from-run", metavar="PRODUCER_RUN_ID")
     parser.add_argument("--reuse-primary-from-run", metavar="PRODUCER_RUN_ID")
     parser.add_argument("--reuse-comparators-from-run", metavar="PRODUCER_RUN_ID")
+    parser.add_argument("--reuse-e60-final-folds-from-run", metavar="INCIDENT_RUN_ID")
     parser.add_argument("--comparator-workers", type=int, default=COMPARATOR_WORKERS_DEFAULT,
                         help="explicit process workers for independent comparators (1-4; default 1)")
     args = parser.parse_args(argv)
@@ -2578,24 +2925,39 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             result = dry_run(reuse_features_from_run=args.reuse_features_from_run,
                              reuse_primary_from_run=args.reuse_primary_from_run,
-                             reuse_comparators_from_run=args.reuse_comparators_from_run)
+                             reuse_comparators_from_run=args.reuse_comparators_from_run,
+                             reuse_e60_final_folds_from_run=args.reuse_e60_final_folds_from_run)
         elif args.execute:
             result = _run(reuse_features_from_run=args.reuse_features_from_run,
                           reuse_primary_from_run=args.reuse_primary_from_run,
                           reuse_comparators_from_run=args.reuse_comparators_from_run,
+                          reuse_e60_final_folds_from_run=args.reuse_e60_final_folds_from_run,
                           comparator_workers=args.comparator_workers)
         elif args.resume:
             result = _run(resume_id=args.resume,
                           reuse_features_from_run=args.reuse_features_from_run,
                           reuse_primary_from_run=args.reuse_primary_from_run,
                           reuse_comparators_from_run=args.reuse_comparators_from_run,
+                          reuse_e60_final_folds_from_run=args.reuse_e60_final_folds_from_run,
                           comparator_workers=args.comparator_workers)
         else:
             if (args.reuse_features_from_run is not None or
                     args.reuse_primary_from_run is not None or
-                    args.reuse_comparators_from_run is not None or args.comparator_workers != 1):
+                    args.reuse_comparators_from_run is not None or
+                    args.reuse_e60_final_folds_from_run is not None or args.comparator_workers != 1):
                 raise DevelopmentInputError("execution options are invalid with status")
-            result = _status(args.status)
+            try:
+                result = _status(args.status)
+            except DevelopmentInputError as exc:
+                if any(word in str(exc).lower() for word in
+                       ("checkpoint integrity", "incomplete stage publication",
+                        "checkpoint lacks durable evaluation", "durable evaluation parent",
+                        "corrupted run artifact", "partial stage")):
+                    print(canonical_json({"run_id": args.status,
+                        "execution_status": "ARTIFACT_INTEGRITY_FAILURE",
+                        "reason": str(exc)}), flush=True)
+                    return 2
+                raise
         print(canonical_json(result), flush=True)
         return 0
     except (DevelopmentInputError, OSError, ValueError, KeyError) as exc:

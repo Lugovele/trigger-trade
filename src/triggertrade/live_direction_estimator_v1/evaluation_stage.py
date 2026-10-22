@@ -8,7 +8,7 @@ from typing import Mapping
 
 from .calendar import (FIVE_MINUTES, FOLDS, H1_END, H1_START, PURGE,
                        Horizon, ProspectiveSchedule, origin)
-from .evaluation_metrics import EvaluationRecord, CellMetrics, _mean, cell_metrics
+from .evaluation_metrics import EvaluationRecord, CellMetrics, _mean, cell_metrics, cell_registered_metrics
 from .model import CLASSES
 from .source import SYMBOLS
 
@@ -210,3 +210,47 @@ def compute_stage(stage: StageEvidence, *, draws: Mapping[str, tuple[int, ...]] 
     return StageMetrics(stage.horizon_minutes, stage.stage, aggregate, by_phase, by_symbol,
                         cells, pooled, _registered(aggregate, by_phase, by_symbol, stage),
                         temporal, leave_one_out, stage.registered_grid_complete)
+
+
+@dataclass(frozen=True)
+class RegisteredVectorIndex:
+    """Immutable origin/symbol lookup for repeated registered-vector draws."""
+
+    stage: StageEvidence
+    rows: tuple[tuple[tuple[tuple[EvaluationRecord, ...], ...], ...], ...]
+
+
+def index_registered_vector(stage: StageEvidence) -> RegisteredVectorIndex:
+    # This expensive check belongs to setup, not to every bootstrap replicate.
+    if stage.contract_mode == "REGISTERED" and not stage.registered_grid_complete:
+        raise ValueError("registered stage grid incomplete")
+    indexed = []
+    for phase in stage.phases:
+        positions = {position: i for i, position in enumerate(phase.positions)}
+        buckets = [[[] for _ in SYMBOLS] for _ in phase.positions]
+        for row in phase.records:
+            buckets[positions[row.prediction.prediction_origin]][
+                SYMBOLS.index(row.prediction.physical_symbol)].append(row)
+        indexed.append(tuple(tuple(tuple(bucket) for bucket in position) for position in buckets))
+    return RegisteredVectorIndex(stage, tuple(indexed))
+
+
+def registered_vector_only(index: RegisteredVectorIndex,
+                           draws: Mapping[str, tuple[int, ...]]) -> dict[str, float | None]:
+    """Compute the frozen vector without pooled, temporal or leave-one-out diagnostics."""
+    stage = index.stage
+    cells = {}
+    for phase, positions in zip(stage.phases, index.rows):
+        selected = draws[phase.phase_id]
+        if any(not 0 <= i < len(positions) for i in selected):
+            raise ValueError("draw index outside scheduled grid")
+        for symbol_index, symbol in enumerate(SYMBOLS):
+            cells[phase.phase_id, symbol] = cell_registered_metrics(
+                row for i in selected for row in positions[i][symbol_index])
+    phase_ids = tuple(phase.phase_id for phase in stage.phases)
+    by_phase = {phase_id: _aggregate([cells[phase_id, symbol] for symbol in SYMBOLS])
+                for phase_id in phase_ids}
+    by_symbol = {symbol: _aggregate([cells[phase_id, symbol] for phase_id in phase_ids])
+                 for symbol in SYMBOLS}
+    aggregate = _reaggregate(cells, phase_ids)
+    return _registered(aggregate, by_phase, by_symbol, stage)
