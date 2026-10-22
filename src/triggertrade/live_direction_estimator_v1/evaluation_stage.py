@@ -208,7 +208,7 @@ def compute_stage(stage: StageEvidence, *, draws: Mapping[str, tuple[int, ...]] 
                 not lo <= row.prediction.prediction_origin < hi) for symbol in SYMBOLS])
     pooled = cell_metrics(row for rows in rows_by_phase.values() for row in rows)
     return StageMetrics(stage.horizon_minutes, stage.stage, aggregate, by_phase, by_symbol,
-                        cells, pooled, _registered(aggregate, by_phase, by_symbol, stage),
+                        cells, pooled, _registered(aggregate, by_phase, by_symbol, stage.stage),
                         temporal, leave_one_out, stage.registered_grid_complete)
 
 
@@ -253,4 +253,4 @@ def registered_vector_only(index: RegisteredVectorIndex,
     by_symbol = {symbol: _aggregate([cells[phase_id, symbol] for phase_id in phase_ids])
                  for symbol in SYMBOLS}
     aggregate = _reaggregate(cells, phase_ids)
-    return _registered(aggregate, by_phase, by_symbol, stage)
+    return _registered(aggregate, by_phase, by_symbol, stage.stage)

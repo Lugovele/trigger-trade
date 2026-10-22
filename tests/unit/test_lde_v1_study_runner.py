@@ -1196,7 +1196,32 @@ def test_comparator_scheduler_returns_canonical_caller_order_on_reuse(tmp_path, 
         jobs.append(job)
     result, failures = runner._schedule_comparator_jobs(tuple(jobs), workers=4)
     assert tuple(result) == tuple(job.key for job in jobs)
+    assert all(isinstance(artifact_sha, str) and len(artifact_sha) == 64
+               for artifact_sha in result.values())
     assert failures == {}
+
+
+def test_comparator_scheduler_does_not_retain_decoded_payload(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    job, _ = _comparator_stage_fixture(tmp_path, monkeypatch)
+    runner._comparator_stage_dir(Path(job.run_dir), job.horizon, job.fit_id).mkdir()
+    references = []
+
+    class DecodedPayload:
+        pass
+
+    def read_stage(_directory, *, job):
+        payload = DecodedPayload()
+        references.append(weakref.ref(payload))
+        return payload, "a" * 64
+
+    monkeypatch.setattr(runner, "_read_comparator_stage", read_stage)
+    results, failures = runner._schedule_comparator_jobs((job,), workers=1)
+    gc.collect()
+    assert results == {job.key: "a" * 64} and failures == {}
+    assert all(reference() is None for reference in references)
 
 
 def test_e120_worker_failure_is_collected_without_discarding_e60_result(tmp_path, monkeypatch):

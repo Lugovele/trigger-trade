@@ -4,6 +4,8 @@ from dataclasses import replace
 from pathlib import Path
 from hashlib import sha256
 from json import dumps, loads
+from math import isfinite
+from random import Random
 
 import pytest
 
@@ -18,6 +20,83 @@ from triggertrade.live_direction_estimator_v1.evaluation_bootstrap import (
 
 def _bits(vector):
     return {key: None if value is None else value.hex() for key, value in vector.items()}
+
+
+def _original_exact_auc(scores):
+    """c95a5e7 AUC loop, retained as an independent arithmetic oracle."""
+    ordered = sorted(scores, key=lambda pair: pair[0])
+    if any(not isfinite(score) for score, _ in ordered):
+        raise ValueError("finite retained log scores required")
+    positives = sum(label for _, label in ordered)
+    negatives = len(ordered) - positives
+    if positives == 0 or negatives == 0:
+        return None
+    wins = 0.0
+    lower_negatives = 0
+    at = 0
+    while at < len(ordered):
+        end = at + 1
+        while end < len(ordered) and ordered[end][0] == ordered[at][0]:
+            end += 1
+        group_positive = sum(label for _, label in ordered[at:end])
+        group_negative = end - at - group_positive
+        wins += group_positive * (lower_negatives + 0.5 * group_negative)
+        lower_negatives += group_negative
+        at = end
+    return wins / (positives * negatives)
+
+
+def _hexify(value):
+    if isinstance(value, float):
+        return value.hex()
+    if isinstance(value, dict):
+        return {key: _hexify(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return tuple(_hexify(item) for item in value)
+    if hasattr(value, "__dataclass_fields__"):
+        return {name: _hexify(getattr(value, name)) for name in value.__dataclass_fields__}
+    return value
+
+
+def test_auc_streamed_tie_counts_bitwise_match_original():
+    from triggertrade.live_direction_estimator_v1.evaluation_metrics import exact_auc
+
+    rng = Random(20261022)
+    for count in (0, 1, 2, 7, 31, 257, 1024):
+        for tie_width in (1, 3, 17):
+            scores = [(float(rng.randrange(max(1, count // tie_width))), bool(rng.getrandbits(1)))
+                      for _ in range(count)]
+            expected, actual = _original_exact_auc(scores), exact_auc(scores)
+            assert (None if expected is None else expected.hex()) == (
+                None if actual is None else actual.hex())
+    for labels in ((True,) * 17, (False,) * 17):
+        assert exact_auc(zip(range(17), labels)) is None
+
+
+def test_bootstrap_auc_optimization_bitwise_matches_original(monkeypatch):
+    import triggertrade.live_direction_estimator_v1.evaluation_metrics as metrics
+
+    stage = _development()
+    optimized = _bootstrap(stage, lengths=(2, 3), replicate_count=5)
+    monkeypatch.setattr(metrics, "exact_auc", _original_exact_auc)
+    original = _bootstrap(stage, lengths=(2, 3), replicate_count=5)
+    assert _hexify(optimized) == _hexify(original)
+
+
+def test_development_registered_family_includes_all_fold_statistics():
+    from triggertrade.live_direction_estimator_v1.evaluation_stage import _registered
+
+    stage = _development()
+    metrics = compute_stage(stage)
+    observed = metrics.registered_vector
+    drawn = registered_vector_only(index_registered_vector(stage),
+                                    {phase.phase_id: (0, 1, 2) for phase in stage.phases})
+    assert len(observed) == len(drawn) == 69
+    assert observed.keys() == drawn.keys()
+    assert all(f"fold.F{i}.delta_ll.B1" in observed for i in range(1, 6))
+    old_family = _registered(metrics.aggregate, metrics.by_phase, metrics.by_symbol, stage)
+    assert len(old_family) == 49
+    assert _bits(old_family) == _bits({key: observed[key] for key in old_family})
 
 
 def test_registered_vector_matches_full_stage_for_duplicate_draws_and_missing():
@@ -79,6 +158,27 @@ def test_checkpoint_rng_progression_matches_oracle():
     result = _bootstrap(stage, lengths=(2, 3), replicate_count=2)
     assert _bits(result.replicate_vectors[2][0]) == _bits(
         compute_stage(stage, draws=draws).registered_vector)
+
+
+def test_resume_rejects_checkpoint_missing_registered_fold_statistics(tmp_path: Path):
+    stage = _development()
+    identity = {"run": "synthetic", "revision": "fixture", "spec": "fixture"}
+    _bootstrap(stage, lengths=(2, 3), replicate_count=2,
+               checkpoint_dir=tmp_path, identity=identity, checkpoint_interval=2)
+    for file in tmp_path.glob("checkpoint-*.json"):
+        wrapper = loads(file.read_bytes())
+        payload = wrapper["payload"]
+        payload["vectors"] = [{key: value for key, value in vector.items()
+                               if not key.startswith("fold.")} for vector in payload["vectors"]]
+        payload["completed_schemes"] = {key: [{name: value for name, value in vector.items()
+                                               if not name.startswith("fold.")} for vector in vectors]
+                                        for key, vectors in payload["completed_schemes"].items()}
+        wrapper["sha256"] = sha256(dumps(payload, sort_keys=True,
+                                         separators=(",", ":")).encode()).hexdigest()
+        file.write_text(dumps(wrapper), encoding="utf-8")
+    with pytest.raises(ValueError, match="registered statistic family mismatch"):
+        _bootstrap(stage, lengths=(2, 3), replicate_count=2,
+                   checkpoint_dir=tmp_path, identity=identity, checkpoint_interval=2)
 
 
 def test_registered_vector_exact_with_probability_ties_and_undefined_auc():

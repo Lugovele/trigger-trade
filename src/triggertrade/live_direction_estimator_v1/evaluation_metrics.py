@@ -236,10 +236,12 @@ def exact_auc(scores: Iterable[tuple[float, bool]]) -> float | None:
     lower_negatives = 0
     at = 0
     while at < len(ordered):
+        score = ordered[at][0]
+        group_positive = int(ordered[at][1])
         end = at + 1
-        while end < len(ordered) and ordered[end][0] == ordered[at][0]:
+        while end < len(ordered) and ordered[end][0] == score:
+            group_positive += ordered[end][1]
             end += 1
-        group_positive = sum(label for _, label in ordered[at:end])
         group_negative = end - at - group_positive
         wins += group_positive * (lower_negatives + 0.5 * group_negative)
         lower_negatives += group_negative
@@ -477,10 +479,13 @@ def cell_registered_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
                 values[f"{method}.auc.{cls}"] = exact_auc(scores)
             values[f"{method}.macro_auc"] = _mean(values[f"{method}.auc.{cls}"] for cls in CLASSES)
     directional = [row for row in rows if row.truth.canonical_class in (L, S)]
+    b3_side_pieces = ()
     for method in ("V1", "B1", "B3"):
         states = [row.prediction.calibrated if method == "V1" else
                   getattr(row.prediction, method.lower()) for row in directional]
         pieces = [side_values(state, row.truth.canonical_class) for state, row in zip(states, directional)]
+        if method == "B3":
+            b3_side_pieces = pieces
         values[f"{method}.side_ll"] = _mean(piece[0] for piece in pieces)
         if method in {"V1", "B3"}:
             values[f"{method}.side_error"] = _mean(float(piece[2] != row.truth.canonical_class)
@@ -506,10 +511,10 @@ def cell_registered_metrics(records: Iterable[EvaluationRecord]) -> CellMetrics:
     values["forced_side_benefit"] = (values["B3.side_error"] - values["V1.side_error"]
                                       if directional else None)
     selected = [row for row in directional if row.prediction.calibrated.hard_class in (L, S)]
-    selected_benefits = [float(side_values(row.prediction.b3, row.truth.canonical_class)[2]
-                               != row.truth.canonical_class) -
+    selected_benefits = [float(piece[2] != row.truth.canonical_class) -
                          float(row.prediction.calibrated.hard_class != row.truth.canonical_class)
-                         for row in selected]
+                         for row, piece in zip(directional, b3_side_pieces)
+                         if row.prediction.calibrated.hard_class in (L, S)]
     values["selected_incidence_benefit"] = (sum(selected_benefits) / len(directional)
                                                if directional else None)
     bins = {cls: _bins(rows, class_index=ci) for ci, cls in enumerate(CLASSES)}

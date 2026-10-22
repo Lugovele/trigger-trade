@@ -7,6 +7,7 @@ from math import ceil, isfinite, sqrt
 from typing import Callable, Mapping
 from pathlib import Path
 from hashlib import sha256
+from itertools import chain
 from json import dumps, loads
 import os
 import stat
@@ -265,6 +266,9 @@ def _bootstrap(stage: StageEvidence, *, lengths: tuple[int, int],
     if saved and (saved["lengths"] != list(lengths) or
                   saved["replicate_count"] != replicate_count):
         raise ValueError("checkpoint sampling contract mismatch")
+    if saved and any(vector.keys() != observed.keys() for vector in chain(
+            saved["vectors"], chain.from_iterable(saved["completed_schemes"].values()))):
+        raise ValueError("checkpoint registered statistic family mismatch")
     by_block = {}
     raw_vectors = {}
     draw_hashes = {}

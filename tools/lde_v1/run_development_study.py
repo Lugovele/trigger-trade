@@ -67,7 +67,7 @@ from triggertrade.live_direction_estimator_v1.report_only_status import seal_rep
 from triggertrade.live_direction_estimator_v1.evaluation_metrics import (
     ProbabilityState, SealedPrediction, JoinedTruth, EvaluationRecord, hard_class,
 )
-from triggertrade.live_direction_estimator_v1.evaluation_stage import PhaseGrid, StageEvidence, StageMetrics, compute_stage
+from triggertrade.live_direction_estimator_v1.evaluation_stage import PhaseGrid, StageEvidence, StageMetrics, compute_stage, _registered
 from triggertrade.live_direction_estimator_v1.evaluation_bootstrap import (
     registered_bootstrap, _checkpoint_payload, PRIMARY_BLOCK, SENSITIVITY_BLOCK, REPLICATES,
 )
@@ -1995,7 +1995,7 @@ def _schedule_comparator_jobs(jobs: tuple[ComparatorJob, ...], *, workers: int) 
         final = _comparator_stage_dir(Path(job.run_dir), job.horizon, job.fit_id)
         if final.exists() or final.is_symlink():
             try:
-                results[job.key] = _read_comparator_stage(final, job=job)
+                results[job.key] = _read_comparator_stage(final, job=job)[1]
             except Exception as exc:
                 failures[job.key] = exc
                 _record_stage_failure("COMPARATOR", f"E{job.horizon} {job.fit_id}", exc)
@@ -2013,7 +2013,7 @@ def _schedule_comparator_jobs(jobs: tuple[ComparatorJob, ...], *, workers: int) 
                     _write_progress_locked()
             try:
                 results[job.key] = _publish_comparator_stage(
-                    Path(_comparator_worker(job)), job=job)
+                    Path(_comparator_worker(job)), job=job)[1]
             except Exception as exc:
                 failures[job.key] = exc
                 _record_stage_failure("COMPARATOR", f"E{job.horizon} {job.fit_id}", exc)
@@ -2035,7 +2035,7 @@ def _schedule_comparator_jobs(jobs: tuple[ComparatorJob, ...], *, workers: int) 
             for future in as_completed(futures):
                 job = futures[future]
                 try:
-                    results[job.key] = _publish_comparator_stage(Path(future.result()), job=job)
+                    results[job.key] = _publish_comparator_stage(Path(future.result()), job=job)[1]
                 except Exception as exc:
                     failures[job.key] = exc
                     _record_stage_failure("COMPARATOR", f"E{job.horizon} {job.fit_id}", exc)
@@ -2426,7 +2426,7 @@ def _run(*, resume_id: str | None = None,
             horizon_jobs = {job.fit_id: job for job in jobs if job.horizon == horizon}
             for fold in FOLDS:
                 job = horizon_jobs[fold.fit_id]
-                _, artifact_sha = comparator_results[job.key]
+                artifact_sha = comparator_results[job.key]
                 _stage_ledger(env=env, run_id=run_id, horizon=horizon,
                               stage=f"{fold.fit_id}_COMPARATOR", artifact_sha=artifact_sha,
                               parents=_effective_stage_parents(
@@ -2447,7 +2447,7 @@ def _run(*, resume_id: str | None = None,
                         inputs=inputs, fold=fold, horizon=horizon,
                         pre_run_reference_sha=pre_run_reference_sha)
                     fold_parents.update(primary_stage=primary_hashes[fold.fit_id],
-                                        comparator_stage=comparator_results[(horizon, fold.fit_id)][1])
+                                        comparator_stage=comparator_results[(horizon, fold.fit_id)])
                     _import_stage(reused_final, destination, fold_parents)
                 phase = _assemble_staged_fold(
                     run_dir=run_dir, env=env, runner_sha=runner_sha,
@@ -2462,7 +2462,7 @@ def _run(*, resume_id: str | None = None,
                     fold=fold, horizon=horizon,
                     pre_run_reference_sha=pre_run_reference_sha)
                 parents = {**parents, "primary_stage": primary_hashes[fold.fit_id],
-                           "comparator_stage": comparator_results[(horizon, fold.fit_id)][1]}
+                           "comparator_stage": comparator_results[(horizon, fold.fit_id)]}
                 parents = _effective_stage_parents(
                     run_dir / f"E{horizon}_{fold.fit_id}.json.gz", parents)[0]
                 _stage_ledger(
@@ -2845,6 +2845,8 @@ def _status(run_id: str) -> dict:
                            for v in final_state.values())
                        and all(v == "GENERATED_CURRENT" for v in dossiers.values()))
     checkpoint_status = {}
+    registered_names = _registered({}, {fold.fit_id: {} for fold in FOLDS},
+                                   {symbol: {} for symbol in SYMBOLS}, "D").keys()
     for horizon in (60, 120):
         folder = run_dir / f"E{horizon}_bootstrap_checkpoints"
         if not folder.exists():
@@ -2862,6 +2864,12 @@ def _status(run_id: str) -> dict:
             if checkpoint and (checkpoint["lengths"] != [PRIMARY_BLOCK, SENSITIVITY_BLOCK] or
                                checkpoint["replicate_count"] != REPLICATES):
                 raise ValueError("checkpoint sampling contract mismatch")
+            if checkpoint and (any(vector.keys() != registered_names
+                                   for vector in checkpoint["vectors"]) or
+                               any(vector.keys() != registered_names
+                                   for scheme in checkpoint["completed_schemes"].values()
+                                   for vector in scheme)):
+                raise ValueError("checkpoint registered statistic family mismatch")
         except (ValueError, KeyError, TypeError, OSError) as exc:
             raise DevelopmentInputError(f"checkpoint integrity failure E{horizon}: {exc}") from exc
         checkpoint_status[f"E{horizon}"] = ({"health": "VALID", "block": checkpoint["length"],
