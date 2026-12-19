@@ -1,0 +1,1382 @@
+{
+  "$defs": {
+    "APPROVE_REJECT.v6.constructed": {
+      "additionalProperties": false,
+      "properties": {
+        "position_construction_result": {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "else": {
+                "properties": {
+                  "rule_results": {
+                    "properties": {
+                      "minimum_net_edge": {
+                        "properties": {
+                          "status": {
+                            "const": "NOT_APPLICABLE"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "if": {
+                "properties": {
+                  "rule_results": {
+                    "properties": {
+                      "minimum_net_edge": {
+                        "properties": {
+                          "enabled": {
+                            "const": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "rule_results": {
+                    "properties": {
+                      "minimum_net_edge": {
+                        "properties": {
+                          "status": {
+                            "const": "PASS"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "approved_economics": {
+              "additionalProperties": false,
+              "properties": {
+                "approved_actual_committed_capital": {
+                  "description": "exact base-10 decimal string; no binary floating point",
+                  "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "approved_actual_order_notional": {
+                  "description": "exact base-10 decimal string; no binary floating point",
+                  "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "approved_entry": {
+                  "description": "exact base-10 decimal string; no binary floating point",
+                  "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "approved_leverage": {
+                  "description": "exact base-10 decimal string; no binary floating point",
+                  "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "approved_quantity": {
+                  "description": "exact base-10 decimal string; no binary floating point",
+                  "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "approved_entry",
+                "approved_quantity",
+                "approved_leverage",
+                "approved_actual_order_notional",
+                "approved_actual_committed_capital"
+              ],
+              "type": "object"
+            },
+            "capital_grant_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "construction_result_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "contract_version": {
+              "const": 6
+            },
+            "decision_cycle_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "direction": {
+              "enum": [
+                "LONG",
+                "SHORT"
+              ],
+              "type": "string"
+            },
+            "event_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "event_variant": {
+              "const": "CONSTRUCTION_RESULT"
+            },
+            "numeric_policy_version": {
+              "const": "TT_NUMERIC_V1"
+            },
+            "occurred_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "order_spec_contract_version": {
+              "const": 5
+            },
+            "order_spec_digest": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "order_spec_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "outcome": {
+              "const": "CONSTRUCTED"
+            },
+            "position_decision_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "position_plan_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "reason_code": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "rule_results": {
+              "additionalProperties": false,
+              "properties": {
+                "minimum_net_edge": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "calculated_value": {
+                      "anyOf": [
+                        {
+                          "description": "exact base-10 decimal string; no binary floating point",
+                          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "configured_value": {
+                      "anyOf": [
+                        {
+                          "description": "exact base-10 decimal string; no binary floating point",
+                          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "reason_code": {
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "status": {
+                      "enum": [
+                        "PASS",
+                        "FAIL",
+                        "UNAVAILABLE",
+                        "NOT_APPLICABLE"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "enabled",
+                    "status",
+                    "configured_value",
+                    "calculated_value",
+                    "reason_code"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "minimum_net_edge"
+              ],
+              "type": "object"
+            },
+            "set_result_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "symbol": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "tranche_id": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "contract_version",
+            "event_variant",
+            "event_id",
+            "occurred_at",
+            "position_decision_id",
+            "construction_result_id",
+            "capital_grant_id",
+            "decision_cycle_id",
+            "set_result_id",
+            "symbol",
+            "reason_code",
+            "rule_results",
+            "outcome",
+            "position_plan_id",
+            "tranche_id",
+            "order_spec_id",
+            "order_spec_digest",
+            "approved_economics",
+            "numeric_policy_version",
+            "direction",
+            "order_spec_contract_version"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "position_construction_result"
+      ],
+      "type": "object"
+    },
+    "APPROVE_REJECT.v6.failed": {
+      "additionalProperties": false,
+      "properties": {
+        "position_construction_result": {
+          "additionalProperties": false,
+          "properties": {
+            "capital_grant_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "construction_result_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "contract_version": {
+              "const": 6
+            },
+            "decision_cycle_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "event_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "event_variant": {
+              "const": "CONSTRUCTION_RESULT"
+            },
+            "failed_gates": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "occurred_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "outcome": {
+              "const": "REJECT"
+            },
+            "position_decision_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "reason_code": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "rule_results": {
+              "additionalProperties": false,
+              "properties": {
+                "minimum_net_edge": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "calculated_value": {
+                      "anyOf": [
+                        {
+                          "description": "exact base-10 decimal string; no binary floating point",
+                          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "configured_value": {
+                      "anyOf": [
+                        {
+                          "description": "exact base-10 decimal string; no binary floating point",
+                          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "reason_code": {
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "status": {
+                      "enum": [
+                        "PASS",
+                        "FAIL",
+                        "UNAVAILABLE",
+                        "NOT_APPLICABLE"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "enabled",
+                    "status",
+                    "configured_value",
+                    "calculated_value",
+                    "reason_code"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "minimum_net_edge"
+              ],
+              "type": "object"
+            },
+            "set_result_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "symbol": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "contract_version",
+            "event_variant",
+            "event_id",
+            "occurred_at",
+            "position_decision_id",
+            "construction_result_id",
+            "capital_grant_id",
+            "decision_cycle_id",
+            "set_result_id",
+            "symbol",
+            "reason_code",
+            "rule_results",
+            "outcome",
+            "failed_gates"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "position_construction_result"
+      ],
+      "type": "object"
+    },
+    "APPROVE_REJECT.v6.initial": {
+      "additionalProperties": false,
+      "properties": {
+        "position_decision": {
+          "additionalProperties": false,
+          "properties": {
+            "construction_gates": {
+              "const": "NOT_YET_EVALUATED"
+            },
+            "contract_version": {
+              "const": 6
+            },
+            "decision": {
+              "enum": [
+                "APPROVE",
+                "REJECT"
+              ]
+            },
+            "decision_cycle_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "direction_decision": {
+              "enum": [
+                "LONG",
+                "SHORT",
+                "NO_TRADE"
+              ]
+            },
+            "direction_policy_content_digest": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "direction_policy_id": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "direction_policy_version": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "event_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "event_variant": {
+              "const": "OPPORTUNITY_DECISION"
+            },
+            "occurred_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "opportunity_checks": {
+              "additionalProperties": false,
+              "properties": {
+                "configuration": {
+                  "enum": [
+                    "PASS",
+                    "FAIL",
+                    "UNAVAILABLE"
+                  ]
+                },
+                "direction_decision": {
+                  "enum": [
+                    "PASS",
+                    "FAIL",
+                    "UNAVAILABLE"
+                  ]
+                },
+                "market_context": {
+                  "enum": [
+                    "PASS",
+                    "FAIL",
+                    "UNAVAILABLE"
+                  ]
+                },
+                "minimum_rr": {
+                  "enum": [
+                    "PASS",
+                    "FAIL",
+                    "UNAVAILABLE",
+                    "NOT_APPLICABLE"
+                  ]
+                },
+                "price_geometry": {
+                  "enum": [
+                    "PASS",
+                    "FAIL",
+                    "UNAVAILABLE"
+                  ]
+                }
+              },
+              "required": [
+                "configuration",
+                "direction_decision",
+                "market_context",
+                "price_geometry",
+                "minimum_rr"
+              ],
+              "type": "object"
+            },
+            "position_decision_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "reason_code": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "set_result_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "symbol": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "contract_version",
+            "event_variant",
+            "event_id",
+            "occurred_at",
+            "position_decision_id",
+            "decision_cycle_id",
+            "set_result_id",
+            "symbol",
+            "decision",
+            "direction_decision",
+            "direction_policy_id",
+            "direction_policy_version",
+            "direction_policy_content_digest",
+            "reason_code",
+            "opportunity_checks",
+            "construction_gates"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "position_decision"
+      ],
+      "type": "object"
+    },
+    "MARKET_HANDOFF.v5": {
+      "additionalProperties": false,
+      "properties": {
+        "market_handoff": {
+          "additionalProperties": false,
+          "properties": {
+            "contract_version": {
+              "const": 5
+            },
+            "created_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "decision_cycle_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "entry_context": {
+              "additionalProperties": false,
+              "properties": {
+                "origin_binding": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "binding_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "core_set_constituent_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "core_set_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "indicator_id": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "level_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "reference_key": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "role_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "timeframe": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_occurrence_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_version": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "binding_id",
+                        "role_id",
+                        "core_set_id",
+                        "core_set_constituent_id",
+                        "trigger_id",
+                        "trigger_version",
+                        "trigger_occurrence_id",
+                        "reference_key",
+                        "indicator_id",
+                        "timeframe",
+                        "level_id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "set_family": {
+                  "enum": [
+                    "TREND_CONTINUATION",
+                    "RANGE",
+                    "BREAKOUT_RECLAIM",
+                    "GENERIC"
+                  ]
+                },
+                "thesis_reference_level_id": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "thesis_reference_policy": {
+                  "enum": [
+                    "REQUIRED",
+                    "PREFERRED",
+                    "NONE"
+                  ]
+                }
+              },
+              "required": [
+                "set_family",
+                "thesis_reference_policy",
+                "thesis_reference_level_id",
+                "origin_binding"
+              ],
+              "type": "object"
+            },
+            "instrument": {
+              "additionalProperties": false,
+              "properties": {
+                "metadata_as_of": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "metadata_revision": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "tick_size": {
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tick_size",
+                "metadata_revision",
+                "metadata_as_of"
+              ],
+              "type": "object"
+            },
+            "matched_constituents": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "core_set_constituent_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "evidence_available_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_digest": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "metric_ids": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "qualified_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "qualified_condition_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "reference_level_ids": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "trigger_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger_occurrence_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger_version": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "core_set_constituent_id",
+                  "trigger_id",
+                  "trigger_version",
+                  "trigger_occurrence_id",
+                  "qualified_condition_id",
+                  "qualified_at",
+                  "evidence_available_at",
+                  "evidence_digest",
+                  "metric_ids",
+                  "reference_level_ids"
+                ],
+                "type": "object"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "metric_observations": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "available_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_digest": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "metric_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "metric_version": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "observed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "source_ref": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "timeframe": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "value": {
+                    "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "metric_id",
+                  "metric_version",
+                  "timeframe",
+                  "value",
+                  "observed_at",
+                  "available_at",
+                  "source_ref",
+                  "evidence_digest"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "reference_geometry": {
+              "additionalProperties": false,
+              "properties": {
+                "levels": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "age_seconds": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "available_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "confirmed_at": {
+                        "anyOf": [
+                          {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "formed_at": {
+                        "anyOf": [
+                          {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "level_id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "level_type": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "price": {
+                        "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                        "type": "string"
+                      },
+                      "relative_position": {
+                        "enum": [
+                          "BELOW_REFERENCE",
+                          "AT_REFERENCE",
+                          "ABOVE_REFERENCE"
+                        ]
+                      },
+                      "source_metric": {
+                        "anyOf": [
+                          {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "timeframe": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "level_id",
+                      "level_type",
+                      "price",
+                      "timeframe",
+                      "formed_at",
+                      "confirmed_at",
+                      "available_at",
+                      "source_metric",
+                      "age_seconds",
+                      "relative_position"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "levels"
+              ],
+              "type": "object"
+            },
+            "set_numeric_policy_version": {
+              "const": "TT_SET_NUMERIC_V1"
+            },
+            "set_provenance": {
+              "additionalProperties": false,
+              "properties": {
+                "configuration_content_digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "core_set_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "set_family": {
+                  "enum": [
+                    "TREND_CONTINUATION",
+                    "RANGE",
+                    "BREAKOUT_RECLAIM",
+                    "GENERIC"
+                  ]
+                },
+                "set_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "set_version": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "set_id",
+                "set_version",
+                "core_set_id",
+                "set_family",
+                "configuration_content_digest"
+              ],
+              "type": "object"
+            },
+            "set_result_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "situation_validity": {
+              "additionalProperties": false,
+              "properties": {
+                "expires_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "frozen_condition_record_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "invalidation_policy_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "valid_at_match": {
+                  "const": true
+                }
+              },
+              "required": [
+                "valid_at_match",
+                "expires_at",
+                "frozen_condition_record_id",
+                "invalidation_policy_id"
+              ],
+              "type": "object"
+            },
+            "sl_context": {
+              "additionalProperties": false,
+              "properties": {
+                "origin_binding": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "binding_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "core_set_constituent_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "core_set_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "indicator_id": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "level_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "reference_key": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "role_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "timeframe": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_occurrence_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_version": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "binding_id",
+                        "role_id",
+                        "core_set_id",
+                        "core_set_constituent_id",
+                        "trigger_id",
+                        "trigger_version",
+                        "trigger_occurrence_id",
+                        "reference_key",
+                        "indicator_id",
+                        "timeframe",
+                        "level_id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "set_family": {
+                  "enum": [
+                    "TREND_CONTINUATION",
+                    "RANGE",
+                    "BREAKOUT_RECLAIM",
+                    "GENERIC"
+                  ]
+                },
+                "thesis_reference_level_id": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "thesis_reference_policy": {
+                  "enum": [
+                    "REQUIRED",
+                    "PREFERRED",
+                    "NONE"
+                  ]
+                }
+              },
+              "required": [
+                "set_family",
+                "thesis_reference_policy",
+                "thesis_reference_level_id",
+                "origin_binding"
+              ],
+              "type": "object"
+            },
+            "snapshot": {
+              "additionalProperties": false,
+              "properties": {
+                "market_snapshot_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "market_snapshot_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "matched_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "reference_price_basis": {
+                  "const": "LAST_TRADED_PRICE"
+                },
+                "reference_price_observed_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "reference_price_source": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "set_match_reference_price": {
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "matched_at",
+                "market_snapshot_at",
+                "market_snapshot_id",
+                "set_match_reference_price",
+                "reference_price_basis",
+                "reference_price_observed_at",
+                "reference_price_source"
+              ],
+              "type": "object"
+            },
+            "symbol": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "tp_context": {
+              "additionalProperties": false,
+              "properties": {
+                "origin_binding": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "binding_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "core_set_constituent_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "core_set_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "indicator_id": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "level_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "reference_key": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "role_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "timeframe": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_occurrence_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "trigger_version": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "binding_id",
+                        "role_id",
+                        "core_set_id",
+                        "core_set_constituent_id",
+                        "trigger_id",
+                        "trigger_version",
+                        "trigger_occurrence_id",
+                        "reference_key",
+                        "indicator_id",
+                        "timeframe",
+                        "level_id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "set_family": {
+                  "enum": [
+                    "TREND_CONTINUATION",
+                    "RANGE",
+                    "BREAKOUT_RECLAIM",
+                    "GENERIC"
+                  ]
+                },
+                "thesis_reference_level_id": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "thesis_reference_policy": {
+                  "enum": [
+                    "REQUIRED",
+                    "PREFERRED",
+                    "NONE"
+                  ]
+                }
+              },
+              "required": [
+                "set_family",
+                "thesis_reference_policy",
+                "thesis_reference_level_id",
+                "origin_binding"
+              ],
+              "type": "object"
+            },
+            "volatility": {
+              "additionalProperties": false,
+              "properties": {
+                "atr_15m": {
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "atr_pct_15m": {
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "atr_15m",
+                "atr_pct_15m"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "contract_version",
+            "decision_cycle_id",
+            "set_result_id",
+            "symbol",
+            "created_at",
+            "set_provenance",
+            "snapshot",
+            "matched_constituents",
+            "metric_observations",
+            "instrument",
+            "volatility",
+            "reference_geometry",
+            "entry_context",
+            "sl_context",
+            "tp_context",
+            "situation_validity",
+            "set_numeric_policy_version"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "market_handoff"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://triggertrade.invalid/spec/v1.2.17/wire.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

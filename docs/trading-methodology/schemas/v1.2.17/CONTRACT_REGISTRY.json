@@ -1,0 +1,31 @@
+{
+  "package_revision": "v1.2.17",
+  "activation": "EXPLICIT_ONLY",
+  "contracts": {
+    "MARKET_HANDOFF": {
+      "version": 5,
+      "producer": "Set",
+      "consumer": "Position Rules",
+      "definitions": ["MARKET_HANDOFF.v5"],
+      "schema_file": "wire.schema.json"
+    },
+    "APPROVE_REJECT": {
+      "version": 6,
+      "producer": "Position Rules",
+      "consumer": "Portfolio Rules",
+      "definitions": [
+        "APPROVE_REJECT.v6.initial",
+        "APPROVE_REJECT.v6.constructed",
+        "APPROVE_REJECT.v6.failed"
+      ],
+      "schema_file": "wire.schema.json"
+    }
+  },
+  "unchanged_contracts": {
+    "CAPITAL_AND_LIMITS": 5,
+    "ORDER_SPEC": 5,
+    "SUBMIT_AUTHORIZED": 5,
+    "ORDER_CANCEL_SIGNAL": 2,
+    "ORDER_PLACED": 3
+  }
+}

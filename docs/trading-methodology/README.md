@@ -1,10 +1,32 @@
-# TriggerTrade — Active Specification Documentation v1.2.15
+# TriggerTrade — Canonical Specification Documentation
+
+## Owner-approved responsibility revision
+
+**Current canonical methodology revision for new designs:** `v1.2.17`.
+
+The canonical **documentation target** for trade-decision ownership is
+[`revisions/v1.2.17/README.md`](revisions/v1.2.17/README.md). It supersedes
+the specific Set/Position/Market Handoff responsibility clauses identified
+there. Position Rules owns final LONG/SHORT/NO TRADE, Entry, SL, TP and
+post-grant quantity. Set owns market-situation analysis and does not bind a
+trade side. Active runtime paths still implement the earlier contract
+versions. Inactive, explicit opt-in v1.2.17 schemas and code exist, but they
+are incomplete and not activated. Do not interpret this documentation
+revision as runtime conformance.
+
+The complete v1.2.15 frozen baseline remains identifiable at Git commit
+`e3aaa67`. Commit `5a2b6c2` added
+the subsequent v1.2.16 market-data as-of contract change; v1.2.17 retains
+that unrelated change. Earlier clauses remain historical evidence and are
+not binding where the v1.2.17 revision explicitly supersedes them.
+
+## Historical baseline metadata
 
 **Package revision:** `v1.2.15`
 **Status:** `IMPLEMENTATION SPECIFICATION BASELINE`  
 **Approval:** `APPROVED FOR IMPLEMENTATION`
 
-This archive contains only the current active TriggerTrade specification documentation and governed schemas. Package revision `v1.2.15` identifies this documentation baseline. Stable numeric-policy IDs and individual wire contract versions are independent version domains and are not changed merely by a package revision.
+At the v1.2.15 freeze, this package contained the then-active TriggerTrade specification documentation and governed schemas. Package revision `v1.2.15` identifies that historical baseline. Stable numeric-policy IDs and individual wire contract versions are independent version domains and are not changed merely by a package revision.
 
 Included:
 - four methodology documents;
