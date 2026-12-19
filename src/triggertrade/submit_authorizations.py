@@ -19,9 +19,10 @@ def build_submit_authorized(
     capital_grant: Mapping[str, Any],
     construction_result: Mapping[str, Any],
     authorized_at: str,
+    allow_v1217: bool = False,
 ) -> TargetContract:
     grant = _grant_body(capital_grant)
-    construction = _construction_body(construction_result)
+    construction = _construction_body(construction_result, allow_v1217=allow_v1217)
     _validate_binding(grant=grant, construction=construction)
     held_committed_capital = str(construction["approved_economics"]["approved_actual_committed_capital"])
     _validate_capacity(grant=grant, held_committed_capital=held_committed_capital)
@@ -53,9 +54,10 @@ def validate_submit_authorized(
     capital_grant: Mapping[str, Any],
     construction_result: Mapping[str, Any],
     submit_authorized: Mapping[str, Any],
+    allow_v1217: bool = False,
 ) -> TargetContract:
     grant = _grant_body(capital_grant)
-    construction = _construction_body(construction_result)
+    construction = _construction_body(construction_result, allow_v1217=allow_v1217)
     _validate_binding(grant=grant, construction=construction)
     parsed = _parse_submit_authorized(submit_authorized)
     authorization = parsed.to_payload()["submit_authorized"]
@@ -64,6 +66,7 @@ def validate_submit_authorized(
         capital_grant=capital_grant,
         construction_result=construction_result,
         authorized_at=str(authorization["authorized_at"]),
+        allow_v1217=allow_v1217,
     ).to_payload()["submit_authorized"]
     for field, value in expected.items():
         if authorization[field] != value:
@@ -97,7 +100,20 @@ def _grant_body(payload: Mapping[str, Any]) -> dict[str, Any]:
     return parsed.to_payload()["capital_and_limits"]
 
 
-def _construction_body(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _construction_body(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> dict[str, Any]:
+    body = payload.get("position_construction_result") if isinstance(payload, Mapping) else None
+    if isinstance(body, Mapping) and body.get("contract_version") == 6:
+        if not allow_v1217:
+            raise SubmitAuthorizationError("APPROVE_REJECT v6 is not active in shared authorization")
+        from triggertrade.contracts.v1217 import V1217ContractError, parse_v1217_contract
+
+        try:
+            parsed = parse_v1217_contract("APPROVE_REJECT", payload)
+        except V1217ContractError as exc:
+            raise SubmitAuthorizationError(str(exc)) from exc
+        if parsed.definition != "APPROVE_REJECT.v6.constructed":
+            raise SubmitAuthorizationError("authorization requires constructed result")
+        return parsed.to_payload()["position_construction_result"]
     try:
         parsed = parse_contract("APPROVE_REJECT", payload, definition="APPROVE_REJECT.constructed")
     except ContractError as exc:

@@ -104,10 +104,11 @@ def evaluate_portfolio_grant(
     policy: PortfolioGrantPolicy,
     venue_facts: Mapping[str, Any],
     as_of: str,
+    allow_v1217: bool = False,
 ) -> PortfolioGrantEvaluation:
     """Evaluate and optionally build one non-reserving Capital and Limits grant."""
 
-    parsed_decision = validate_approved_initial_decision(approved_decision)
+    parsed_decision = validate_approved_initial_decision(approved_decision, allow_v1217=allow_v1217)
     decision = parsed_decision.to_payload()["position_decision"]
     symbol = str(decision["symbol"]).upper()
     gate_results: dict[str, dict[str, Any]] = {}
@@ -250,6 +251,7 @@ def evaluate_portfolio_grant(
             relevant_portfolio_limits=policy.relevant_limits_payload(),
             accounting_policy=policy.accounting_policy_payload(),
             venue_facts=venue_facts,
+            allow_v1217=allow_v1217,
         )
     except CapitalGrantError as exc:
         raise PortfolioGrantError(str(exc)) from exc
@@ -263,7 +265,20 @@ def evaluate_portfolio_grant(
     )
 
 
-def validate_approved_initial_decision(payload: Mapping[str, Any]) -> TargetContract:
+def validate_approved_initial_decision(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> TargetContract:
+    if isinstance(payload.get("position_decision"), Mapping) and payload["position_decision"].get("contract_version") == 6:
+        if not allow_v1217:
+            raise PortfolioGrantError("APPROVE_REJECT v6 is not active in the shared grant path")
+        from triggertrade.contracts.registry import ContractType
+        from triggertrade.contracts.v1217 import V1217ContractError, validate_approve_reject_v6_initial
+
+        try:
+            validated = validate_approve_reject_v6_initial(payload)
+        except V1217ContractError as exc:
+            raise PortfolioGrantError(str(exc)) from exc
+        if validated["position_decision"]["decision"] != "APPROVE":
+            raise PortfolioGrantError("Portfolio grants require APPROVE initial decisions")
+        return TargetContract(ContractType.APPROVE_REJECT, 6, "APPROVE_REJECT.initial", validated)
     try:
         parsed = validate_contract_edge(
             producer="Position",

@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 
+from triggertrade.canonical_json import canonical_json_digest
 from triggertrade.contracts import parse_contract
 from triggertrade.persistence import (
     DurableMessageStore,
@@ -55,6 +56,21 @@ def test_b7b_constructs_exact_sizing_economics_and_order_spec_from_grant():
     assert spec["order_spec"]["economics"]["planned_net_edge_pct"] == "9.9195"
     assert construction["position_construction_result"]["approved_economics"]["approved_quantity"] == "5.007"
     assert construction["position_construction_result"]["rule_results"]["minimum_net_edge"]["calculated_value"] == "9.9195"
+
+
+def test_b7b_legacy_order_spec_provenance_and_digest_are_stable():
+    request = command()
+    source = request.position_opportunity_state["position_opportunity_state"]["source_contracts"]["market_handoff"]["market_handoff"]
+    assert source["contract_version"] == 4
+    assert source["set_provenance"]["set_version"] != source["set_result_id"]
+
+    evaluation = evaluate_position_construction(request)
+
+    assert evaluation.order_spec is not None
+    spec = evaluation.order_spec.to_payload()
+    # Persisted and historical v4/v5 specs carry set_result_id here; changing it needs a versioned change.
+    assert spec["order_spec"]["provenance"]["set_version"] == source["set_result_id"]
+    assert canonical_json_digest(spec) == "0f666e9edbec60172acb9441f916b8cb1968815312b7e21df591a37ee5144545"
 
 
 def test_b7b_rejects_zero_quantity_without_spec_or_repair():

@@ -72,10 +72,10 @@ class PositionConstructionCommand:
     position_opportunity_state: Mapping[str, Any]
 
 
-def evaluate_position_construction(command: PositionConstructionCommand) -> PositionConstructionEvaluation:
+def evaluate_position_construction(command: PositionConstructionCommand, *, allow_v1217: bool = False) -> PositionConstructionEvaluation:
     grant_contract = _capital_grant(command.capital_grant)
     grant = grant_contract.to_payload()["capital_and_limits"]
-    opportunity = _opportunity_state(command.position_opportunity_state)
+    opportunity = _opportunity_state(command.position_opportunity_state, allow_v1217=allow_v1217)
     decision = opportunity["decision"]
     evaluation = opportunity["evaluation"]
     rules_version = opportunity["source_configuration"]["rules_version"]
@@ -209,16 +209,26 @@ def _capital_grant(payload: Mapping[str, Any]) -> TargetContract:
         raise PositionConstructionEvaluationError(str(exc)) from exc
 
 
-def _opportunity_state(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _opportunity_state(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> dict[str, Any]:
     try:
         state = payload["position_opportunity_state"]
     except KeyError as exc:
         raise PositionConstructionEvaluationError("position_opportunity_state is required") from exc
     decision = state["decision"]
-    try:
-        parse_contract("APPROVE_REJECT", {"position_decision": decision}, definition="APPROVE_REJECT.initial")
-    except ContractError as exc:
-        raise PositionConstructionEvaluationError(str(exc)) from exc
+    if decision.get("contract_version") == 6:
+        if not allow_v1217:
+            raise PositionConstructionEvaluationError("APPROVE_REJECT v6 is not active in the shared construction path")
+        from triggertrade.contracts.v1217 import V1217ContractError, validate_approve_reject_v6_initial
+
+        try:
+            validate_approve_reject_v6_initial({"position_decision": decision})
+        except V1217ContractError as exc:
+            raise PositionConstructionEvaluationError(str(exc)) from exc
+    else:
+        try:
+            parse_contract("APPROVE_REJECT", {"position_decision": decision}, definition="APPROVE_REJECT.initial")
+        except ContractError as exc:
+            raise PositionConstructionEvaluationError(str(exc)) from exc
     return dict(state)
 
 
@@ -226,6 +236,8 @@ def _validate_identity(*, grant: Mapping[str, Any], decision: Mapping[str, Any],
     for field in ("position_decision_id", "decision_cycle_id", "set_result_id", "symbol"):
         if grant[field] != decision[field] or grant[field] != evaluation[field]:
             raise PositionConstructionEvaluationError("IDENTITY_INVALID")
+    if decision.get("contract_version") == 6 and evaluation.get("direction") != decision.get("direction_decision"):
+        raise PositionConstructionEvaluationError("DIRECTION_IDENTITY_INVALID")
 
 
 def _price_result(evaluation: Mapping[str, Any], key: str) -> dict[str, Any]:
@@ -418,8 +430,13 @@ def _venue_validation_payload(grant: Mapping[str, Any]) -> dict[str, Any]:
 def _provenance_payload(*, opportunity: Mapping[str, Any], grant: Mapping[str, Any]) -> dict[str, Any]:
     source_config = opportunity["source_configuration"]
     source_contract = opportunity["source_contracts"]["market_handoff"]["market_handoff"]
+    if source_contract["contract_version"] == 5:
+        set_version = source_contract["set_provenance"]["set_version"]
+    else:
+        # Legacy handoffs keep their established value so existing Order Spec digests stay stable.
+        set_version = source_contract.get("set_version", source_contract["set_result_id"])
     return {
-        "set_version": str(source_contract.get("set_version", source_contract["set_result_id"])),
+        "set_version": str(set_version),
         "position_rules_version": str(source_config["version"]),
         "instrument_metadata_revision": grant["venue_facts"]["instrument"]["metadata_revision"],
         "market_snapshot_at": source_contract["snapshot"]["market_snapshot_at"],

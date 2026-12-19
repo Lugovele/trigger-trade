@@ -14,9 +14,12 @@ class SchemaValidationError(ValueError):
     """Raised when a payload does not match the approved wire schema."""
 
 
-def validate_wire_definition(definition: str, payload: Mapping[str, Any]) -> None:
+def validate_wire_definition(
+    definition: str, payload: Mapping[str, Any], *, schema_document: Mapping[str, Any] | None = None,
+) -> None:
+    document = WIRE_SCHEMA if schema_document is None else schema_document
     try:
-        schema = WIRE_SCHEMA["$defs"][definition]
+        schema = document["$defs"][definition]
     except KeyError as exc:
         raise SchemaValidationError(f"unknown approved wire definition: {definition}") from exc
     _validate(schema, payload, path=definition)

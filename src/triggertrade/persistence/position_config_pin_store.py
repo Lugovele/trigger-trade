@@ -42,6 +42,7 @@ class PositionConfigPinStore:
         market_handoff: dict[str, Any],
         rules_version: TradingRulesVersion,
         pinned_at: str,
+        allow_v1217: bool = False,
     ) -> tuple[PositionConfigPinRecord, bool]:
         try:
             pin = build_position_config_pin(
@@ -49,6 +50,7 @@ class PositionConfigPinStore:
                 market_handoff=market_handoff,
                 rules_version=rules_version,
                 pinned_at=pinned_at,
+            allow_v1217=allow_v1217,
             )
         except PositionConfigPinError as exc:
             raise PostgresPersistenceError(str(exc)) from exc

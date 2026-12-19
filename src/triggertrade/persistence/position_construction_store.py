@@ -45,11 +45,13 @@ class PositionConstructionStore:
         *,
         capital_grant: dict[str, Any],
         construction_result: dict[str, Any],
+        allow_v1217: bool = False,
     ) -> tuple[PositionConstructionRecord, bool]:
         try:
             parsed = validate_position_construction_result(
                 capital_grant=capital_grant,
                 construction_result=construction_result,
+                allow_v1217=allow_v1217,
             )
         except PositionConstructionError as exc:
             raise PostgresPersistenceError(str(exc)) from exc
@@ -145,7 +147,7 @@ class PositionConstructionStore:
             producer="Position",
             consumer="Portfolio",
             message_type="APPROVE_REJECT",
-            message_version="5",
+            message_version=str(record.payload["position_construction_result"]["contract_version"]),
             payload=record.payload,
             aggregate_id=record.capital_grant_id,
             causation_id=record.position_decision_id,

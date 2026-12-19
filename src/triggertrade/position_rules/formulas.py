@@ -599,6 +599,8 @@ def _handoff_body(payload: Mapping[str, Any]) -> dict[str, Any]:
         )
     except (ContractError, ContractBindingError) as exc:
         raise PositionOpportunityError(str(exc)) from exc
+    if parsed.version != 4:
+        raise PositionOpportunityError("legacy Position formulas require MARKET_HANDOFF v4")
     return parsed.to_payload()["market_handoff"]
 
 

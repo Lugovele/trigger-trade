@@ -66,6 +66,8 @@ class PositionOpportunityHandler:
             )
         except (ContractError, ContractBindingError) as exc:
             raise PositionOpportunityError(str(exc)) from exc
+        if market_handoff.version != 4:
+            raise PositionOpportunityError("legacy Position evaluator requires MARKET_HANDOFF v4")
         market_handoff_payload = market_handoff.to_payload()
         pin = build_position_config_pin(
             position_decision_id=command.position_decision_id,

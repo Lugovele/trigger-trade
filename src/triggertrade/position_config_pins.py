@@ -62,6 +62,7 @@ def build_position_config_pin(
     market_handoff: Mapping[str, Any],
     rules_version: TradingRulesVersion,
     pinned_at: str,
+    allow_v1217: bool = False,
 ) -> PositionConfigPin:
     """Bind the current Position configuration before opportunity evaluation.
 
@@ -69,17 +70,25 @@ def build_position_config_pin(
     validates and binds identities only; it does not calculate Position gates.
     """
 
-    try:
-        parsed_handoff = validate_contract_edge(
-            producer="Set",
-            consumer="Position",
-            contract_type="MARKET_HANDOFF",
-            payload=market_handoff,
-            definition="MARKET_HANDOFF",
-        )
-    except (ContractError, ContractBindingError) as exc:
-        raise PositionConfigPinError(str(exc)) from exc
-    handoff_payload = parsed_handoff.to_payload()
+    if allow_v1217:
+        from triggertrade.contracts.v1217 import V1217ContractError, validate_market_handoff_v5
+
+        try:
+            handoff_payload = validate_market_handoff_v5(market_handoff)
+        except V1217ContractError as exc:
+            raise PositionConfigPinError(str(exc)) from exc
+    else:
+        try:
+            parsed_handoff = validate_contract_edge(
+                producer="Set",
+                consumer="Position",
+                contract_type="MARKET_HANDOFF",
+                payload=market_handoff,
+                definition="MARKET_HANDOFF",
+            )
+        except (ContractError, ContractBindingError) as exc:
+            raise PositionConfigPinError(str(exc)) from exc
+        handoff_payload = parsed_handoff.to_payload()
     body = handoff_payload["market_handoff"]
     return PositionConfigPin(
         position_decision_id=position_decision_id,

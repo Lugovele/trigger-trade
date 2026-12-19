@@ -95,10 +95,11 @@ def validate_order_spec_for_construction(
     *,
     construction_result: Mapping[str, Any],
     order_spec: Mapping[str, Any],
+    allow_v1217: bool = False,
 ) -> TargetContract:
     """Validate immutable Order Spec identity and scalar duplication."""
 
-    construction = _constructed_body(construction_result)
+    construction = _constructed_body(construction_result, allow_v1217=allow_v1217)
     parsed = validate_order_spec(order_spec=order_spec)
     spec = parsed.to_payload()["order_spec"]
     for field in (
@@ -157,7 +158,20 @@ def _grant_body(payload: Mapping[str, Any]) -> dict[str, Any]:
     return parsed.to_payload()["capital_and_limits"]
 
 
-def _constructed_body(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _constructed_body(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> dict[str, Any]:
+    body = payload.get("position_construction_result") if isinstance(payload, Mapping) else None
+    if isinstance(body, Mapping) and body.get("contract_version") == 6:
+        if not allow_v1217:
+            raise OrderSpecError("APPROVE_REJECT v6 is not active in the shared Order Spec path")
+        from triggertrade.contracts.v1217 import V1217ContractError, parse_v1217_contract
+
+        try:
+            parsed = parse_v1217_contract("APPROVE_REJECT", payload)
+        except V1217ContractError as exc:
+            raise OrderSpecError(str(exc)) from exc
+        if parsed.definition != "APPROVE_REJECT.v6.constructed":
+            raise OrderSpecError("constructed result is required for Order Spec")
+        return parsed.to_payload()["position_construction_result"]
     try:
         parsed = parse_contract("APPROVE_REJECT", payload, definition="APPROVE_REJECT.constructed")
     except ContractError as exc:

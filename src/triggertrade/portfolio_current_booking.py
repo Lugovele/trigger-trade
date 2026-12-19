@@ -92,6 +92,7 @@ def evaluate_current_portfolio_booking(
     portfolio_state: PortfolioState,
     policy: PortfolioCurrentBookingPolicy,
     authorized_at: str,
+    allow_v1217: bool = False,
 ) -> PortfolioCurrentBookingEvaluation:
     """Evaluate B8C current gates and build Submit Authorized only on success."""
 
@@ -99,7 +100,7 @@ def evaluate_current_portfolio_booking(
     authorization_id = _text(authorization_id, field="authorization_id")
     authorized_at = _text(authorized_at, field="authorized_at")
     grant_contract = _capital_grant(capital_grant)
-    construction_contract = _constructed_result(construction_result)
+    construction_contract = _constructed_result(construction_result, allow_v1217=allow_v1217)
     grant = grant_contract.to_payload()["capital_and_limits"]
     construction = construction_contract.to_payload()["position_construction_result"]
     _validate_identity(grant=grant, construction=construction)
@@ -158,6 +159,7 @@ def evaluate_current_portfolio_booking(
             capital_grant=grant_contract.to_payload(),
             construction_result=construction_contract.to_payload(),
             authorized_at=authorized_at,
+            allow_v1217=allow_v1217,
         )
     except SubmitAuthorizationError as exc:
         raise PortfolioCurrentBookingError(str(exc)) from exc
@@ -182,7 +184,20 @@ def _capital_grant(payload: Mapping[str, Any]) -> TargetContract:
         raise PortfolioCurrentBookingError(str(exc)) from exc
 
 
-def _constructed_result(payload: Mapping[str, Any]) -> TargetContract:
+def _constructed_result(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> TargetContract:
+    body = payload.get("position_construction_result") if isinstance(payload, Mapping) else None
+    if isinstance(body, Mapping) and body.get("contract_version") == 6:
+        if not allow_v1217:
+            raise PortfolioCurrentBookingError("APPROVE_REJECT v6 is not active in shared booking")
+        from triggertrade.contracts.v1217 import V1217ContractError, parse_v1217_contract
+
+        try:
+            parsed = parse_v1217_contract("APPROVE_REJECT", payload)
+        except V1217ContractError as exc:
+            raise PortfolioCurrentBookingError(str(exc)) from exc
+        if parsed.definition != "APPROVE_REJECT.v6.constructed":
+            raise PortfolioCurrentBookingError("current booking requires CONSTRUCTED outcome")
+        return parsed
     try:
         return parse_contract("APPROVE_REJECT", payload, definition="APPROVE_REJECT.constructed")
     except ContractError as exc:

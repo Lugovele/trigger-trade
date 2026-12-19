@@ -101,15 +101,16 @@ def validate_position_construction_result(
     *,
     capital_grant: Mapping[str, Any],
     construction_result: Mapping[str, Any],
+    allow_v1217: bool = False,
 ) -> TargetContract:
     """Validate a construction result against its exact Capital and Limits grant."""
 
-    return _parse_and_validate(capital_grant=capital_grant, construction_result=construction_result)
+    return _parse_and_validate(capital_grant=capital_grant, construction_result=construction_result, allow_v1217=allow_v1217)
 
 
-def _parse_and_validate(*, capital_grant: Mapping[str, Any], construction_result: Mapping[str, Any]) -> TargetContract:
+def _parse_and_validate(*, capital_grant: Mapping[str, Any], construction_result: Mapping[str, Any], allow_v1217: bool = False) -> TargetContract:
     grant = _grant_body(capital_grant)
-    parsed = _parse_construction(construction_result)
+    parsed = _parse_construction(construction_result, allow_v1217=allow_v1217)
     body = parsed.to_payload()["position_construction_result"]
     for field in ("capital_grant_id", "position_decision_id", "decision_cycle_id", "set_result_id", "symbol"):
         if body[field] != grant[field]:
@@ -126,12 +127,21 @@ def _grant_body(payload: Mapping[str, Any]) -> dict[str, Any]:
     return parsed.to_payload()["capital_and_limits"]
 
 
-def _parse_construction(payload: Mapping[str, Any]) -> TargetContract:
+def _parse_construction(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> TargetContract:
     try:
         body = payload["position_construction_result"]
     except KeyError as exc:
         raise PositionConstructionError("position_construction_result is required") from exc
     outcome = body.get("outcome")
+    if body.get("contract_version") == 6:
+        if not allow_v1217:
+            raise PositionConstructionError("APPROVE_REJECT v6 is not active in the shared construction path")
+        from triggertrade.contracts.v1217 import V1217ContractError, parse_v1217_contract
+
+        try:
+            return parse_v1217_contract("APPROVE_REJECT", payload)
+        except V1217ContractError as exc:
+            raise PositionConstructionError(str(exc)) from exc
     definition = "APPROVE_REJECT.constructed" if outcome == "CONSTRUCTED" else "APPROVE_REJECT.failed"
     try:
         return parse_contract("APPROVE_REJECT", payload, definition=definition)

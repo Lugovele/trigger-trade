@@ -41,11 +41,13 @@ class CapitalGrantStore:
         *,
         approved_decision: dict[str, Any],
         capital_grant: dict[str, Any],
+        allow_v1217: bool = False,
     ) -> tuple[CapitalGrantRecord, bool]:
         try:
             parsed = validate_capital_grant_for_decision(
                 approved_decision=approved_decision,
                 capital_grant=capital_grant,
+                allow_v1217=allow_v1217,
             )
         except CapitalGrantError as exc:
             raise PostgresPersistenceError(str(exc)) from exc

@@ -46,11 +46,13 @@ class OrderSpecStore:
         *,
         construction_result: dict[str, Any],
         order_spec: dict[str, Any],
+        allow_v1217: bool = False,
     ) -> tuple[OrderSpecRecord, bool]:
         try:
             parsed = validate_order_spec_for_construction(
                 construction_result=construction_result,
                 order_spec=order_spec,
+                allow_v1217=allow_v1217,
             )
         except OrderSpecError as exc:
             raise PostgresPersistenceError(str(exc)) from exc

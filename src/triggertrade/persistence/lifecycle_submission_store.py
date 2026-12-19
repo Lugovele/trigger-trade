@@ -8,7 +8,7 @@ from hashlib import sha256
 import json
 from typing import Any
 
-from triggertrade.canonical_json import canonical_json_text
+from triggertrade.canonical_json import canonical_json_digest, canonical_json_text
 from triggertrade.lifecycle_submission import (
     LifecycleSubmissionError,
     LifecycleSubmissionIntent,
@@ -174,7 +174,60 @@ class LifecycleSubmissionStore:
         submission_intent_id: str,
         dispatch_cutpoint_id: str,
         started_at: str,
+        allow_v1217: bool = False,
     ) -> LifecycleSubmissionRecord:
+        record = self._get_required(submission_intent_id)
+        lineage = self._observations.get(
+            owner="Lifecycle", state_type="V1217_ORDER_LINEAGE",
+            state_id=record.order_spec_id,
+        )
+        position_v1217 = self._observations.get(
+            owner="Position", state_type="position_opportunity_v1217",
+            state_id=record.position_decision_id,
+        )
+        if lineage is not None or position_v1217 is not None:
+            if not allow_v1217:
+                raise LifecycleSubmissionConflict("v1.2.17 dispatch requires explicit version routing")
+            if lineage is None or position_v1217 is None:
+                raise LifecycleSubmissionConflict("v1.2.17 dispatch lineage is incomplete")
+            from .durable_messages import DurableMessageStore
+            from .v1217_atomic_admission import V1217AtomicAdmissionStore
+            from .v1217_hold_store import V1217HoldStore
+
+            DurableMessageStore(self._connection).lock_frontier_head(
+                scope_key=f"V1217_SITUATION:{record.set_result_id}",
+            )
+            proof_record = self._observations.get(
+                owner="Lifecycle", state_type="V1217_ADMISSION_PROOF",
+                state_id=record.order_spec_id,
+            )
+            if proof_record is None:
+                raise LifecycleSubmissionConflict("v1.2.17 atomic admission proof is absent")
+            proof = proof_record.payload["v1217_admission_proof"]
+            if (
+                proof["order_spec_id"] != record.order_spec_id
+                or proof["start_gate_id"] != record.start_gate_id
+                or proof["submission_intent_id"] != record.submission_intent_id
+                or proof["authorization_id"] != record.authorization_id
+                or proof["lineage_digest"] != canonical_json_digest(lineage.payload)
+            ):
+                raise LifecycleSubmissionConflict("v1.2.17 admission proof does not match submission")
+            admission = V1217AtomicAdmissionStore(self._connection)
+            body = lineage.payload["v1217_order_lineage"]
+            set_config = body["set_configuration"]
+            admission._require_governed("SET", set_config["set_id"], set_config["set_version"], set_config["configuration_content_digest"])
+            position_config = body["position_configuration"]
+            admission._require_governed("Position", position_config["id"], position_config["version"], position_config["content_digest"])
+            portfolio_config = body["portfolio_configuration"]
+            admission._require_governed("Portfolio", portfolio_config["configuration_id"], portfolio_config["configuration_version"], portfolio_config["configuration_content_digest"])
+            V1217HoldStore(self._connection).require_consumed(
+                authorization_id=record.authorization_id, order_spec_id=record.order_spec_id,
+            )
+            admission._require_current_situation(
+                record.set_result_id, record.decision_cycle_id,
+            )
+        elif allow_v1217:
+            raise LifecycleSubmissionConflict("v1.2.17 dispatch lineage is absent")
         return self._mark_dispatch(
             submission_intent_id=submission_intent_id,
             lifecycle_state=SUBMITTING,

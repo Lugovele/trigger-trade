@@ -22,6 +22,7 @@ from .portfolio_cooldown_store import PortfolioCooldownRecord, PortfolioCooldown
 from .position_construction_store import PositionConstructionStore
 from .postgres import OwnerStateConflict, OwnerStateStore, PostgresPersistenceError
 from .submit_authorization_store import SubmitAuthorizationRecord, SubmitAuthorizationStore
+from .v1217_hold_store import V1217HoldStore
 
 
 class PortfolioCurrentBookingConflict(PostgresPersistenceError):
@@ -53,6 +54,7 @@ class PortfolioCurrentBookingWorkflow:
         self._specs = OrderSpecStore(connection)
         self._authorizations = SubmitAuthorizationStore(connection)
         self._cooldowns = PortfolioCooldownStore(connection)
+        self._v1217_holds = V1217HoldStore(connection)
 
     def evaluate_and_record(
         self,
@@ -63,8 +65,9 @@ class PortfolioCurrentBookingWorkflow:
         portfolio_state: PortfolioState,
         policy: PortfolioCurrentBookingPolicy,
         authorized_at: str,
+        allow_v1217: bool = False,
     ) -> tuple[PortfolioCurrentBookingRecord, bool]:
-        existing = self.get_by_construction_result_id(construction_result_id=construction_result_id)
+        existing = self.get_by_construction_result_id(construction_result_id=construction_result_id, allow_v1217=allow_v1217)
         if existing is not None:
             return existing, False
         construction_record = self._constructions.get_by_construction_result_id(
@@ -93,6 +96,7 @@ class PortfolioCurrentBookingWorkflow:
             portfolio_state=portfolio_state,
             policy=policy,
             authorized_at=authorized_at,
+            allow_v1217=allow_v1217,
         )
         payload = _workflow_payload(evaluation, portfolio_state=portfolio_state, policy=policy)
         digest = canonical_json_digest(payload)
@@ -117,8 +121,14 @@ class PortfolioCurrentBookingWorkflow:
                 capital_grant=grant_record.payload,
                 construction_result=construction_record.payload,
                 submit_authorized=submit_authorized,
+                allow_v1217=allow_v1217,
             )
             auth_body = authorization_record.payload["submit_authorized"]
+            if allow_v1217:
+                self._v1217_holds.create(
+                    authorization_id=auth_body["authorization_id"],
+                    order_spec_id=auth_body["order_spec_id"],
+                )
             cooldown_record, _ = self._cooldowns.create_pin(
                 authorization_id=auth_body["authorization_id"],
                 tranche_id=auth_body["tranche_id"],
@@ -135,7 +145,7 @@ class PortfolioCurrentBookingWorkflow:
             cooldown=cooldown_record,
         ), inserted
 
-    def get_by_construction_result_id(self, *, construction_result_id: str) -> PortfolioCurrentBookingRecord | None:
+    def get_by_construction_result_id(self, *, construction_result_id: str, allow_v1217: bool = False) -> PortfolioCurrentBookingRecord | None:
         state = self._owner_state.get(
             owner="Portfolio",
             state_type="portfolio_current_booking",
@@ -143,6 +153,9 @@ class PortfolioCurrentBookingWorkflow:
         )
         if state is None:
             return None
+        stored_construction = state.payload["portfolio_current_booking_workflow"]["booking"]["construction_result"]
+        if stored_construction["position_construction_result"]["contract_version"] == 6 and not allow_v1217:
+            raise PostgresPersistenceError("v1.2.17 booking requires explicit version routing")
         booking = state.payload["portfolio_current_booking_workflow"]["booking"]
         authorization = None
         cooldown = None

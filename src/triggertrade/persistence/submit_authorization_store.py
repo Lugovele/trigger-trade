@@ -45,12 +45,14 @@ class SubmitAuthorizationStore:
         capital_grant: dict[str, Any],
         construction_result: dict[str, Any],
         submit_authorized: dict[str, Any],
+        allow_v1217: bool = False,
     ) -> tuple[SubmitAuthorizationRecord, bool]:
         try:
             parsed = validate_submit_authorized(
                 capital_grant=capital_grant,
                 construction_result=construction_result,
                 submit_authorized=submit_authorized,
+                allow_v1217=allow_v1217,
             )
         except SubmitAuthorizationError as exc:
             raise PostgresPersistenceError(str(exc)) from exc

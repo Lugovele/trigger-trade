@@ -28,8 +28,9 @@ def build_capital_and_limits_grant(
     relevant_portfolio_limits: Mapping[str, Any],
     accounting_policy: Mapping[str, Any],
     venue_facts: Mapping[str, Any],
+    allow_v1217: bool = False,
 ) -> TargetContract:
-    decision = _approved_decision_body(approved_decision)
+    decision = _approved_decision_body(approved_decision, allow_v1217=allow_v1217)
     payload = {
         "capital_and_limits": {
             "contract_version": 5,
@@ -63,8 +64,9 @@ def validate_capital_grant_for_decision(
     *,
     approved_decision: Mapping[str, Any],
     capital_grant: Mapping[str, Any],
+    allow_v1217: bool = False,
 ) -> TargetContract:
-    decision = _approved_decision_body(approved_decision)
+    decision = _approved_decision_body(approved_decision, allow_v1217=allow_v1217)
     parsed = _parse_grant(capital_grant)
     grant = parsed.to_payload()["capital_and_limits"]
     for field in ("position_decision_id", "decision_cycle_id", "set_result_id", "symbol"):
@@ -73,7 +75,19 @@ def validate_capital_grant_for_decision(
     return parsed
 
 
-def _approved_decision_body(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _approved_decision_body(payload: Mapping[str, Any], *, allow_v1217: bool = False) -> dict[str, Any]:
+    if isinstance(payload.get("position_decision"), Mapping) and payload["position_decision"].get("contract_version") == 6:
+        if not allow_v1217:
+            raise CapitalGrantError("APPROVE_REJECT v6 is not active in the shared grant path")
+        from triggertrade.contracts.v1217 import V1217ContractError, validate_approve_reject_v6_initial
+
+        try:
+            body = validate_approve_reject_v6_initial(payload)["position_decision"]
+        except V1217ContractError as exc:
+            raise CapitalGrantError(str(exc)) from exc
+        if body["decision"] != "APPROVE":
+            raise CapitalGrantError("Capital and Limits may only be issued for APPROVE decisions")
+        return body
     try:
         parsed = parse_contract("APPROVE_REJECT", payload, definition="APPROVE_REJECT.initial")
     except ContractError as exc:
