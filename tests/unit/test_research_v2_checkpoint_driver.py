@@ -6,12 +6,12 @@ import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
-import shutil
 
 import pytest
 
 from tools.audit.research_v2_checkpoint_driver import parse_args, run_research_v2_checkpoint_driver
 from tools.research_v2.run_7d_screen import EXPECTED_DATASET_ID, load_ordered_jobs
+from tests.unit._workspace import fresh_workspace_dir
 
 
 def test_research_v2_checkpoint_driver_cli_parsing() -> None:
@@ -208,6 +208,8 @@ def _dataset_manifest(tmp_path: Path) -> Path:
     digest = sha256(data_file.read_bytes()).hexdigest()
     manifest = {
         "dataset_id": EXPECTED_DATASET_ID,
+        "screen_start": "2026-08-19T00:00:00Z",
+        "screen_end": "2026-08-26T00:00:00Z",
         "status": "DATA_READY",
         "validation": {"status": "PASS"},
         "coverage": {
@@ -267,6 +269,8 @@ def _dataset_manifest_with_candles(tmp_path: Path) -> Path:
         )
     manifest = {
         "dataset_id": EXPECTED_DATASET_ID,
+        "screen_start": "2026-08-19T00:00:00Z",
+        "screen_end": "2026-08-26T00:00:00Z",
         "status": "DATA_READY",
         "validation": {"status": "PASS"},
         "coverage": {
@@ -339,10 +343,7 @@ def _write_raw_fixture(path: Path, *, symbol: str) -> None:
 
 def _workspace_tmp(name: str) -> Path:
     path = Path("runtime/tmp/research_v2_checkpoint_driver") / name
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True)
-    return path
+    return fresh_workspace_dir(path)
 
 
 def _result(job_id: str, fingerprint: str) -> dict[str, object]:

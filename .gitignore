@@ -29,6 +29,7 @@ pytest-tmp/
 coverage.xml
 htmlcov/
 .pytest-*/
+.pytest_*/
 Users*AppDataLocalTemptriggertrade-pytest-*/
 
 # Build artifacts
@@ -58,6 +59,15 @@ exchange_snapshots/
 market_snapshots/
 
 # Temporary files
+.tt-tmp/
+/.pac/
+/.pad/
+/.pfc/
+/.pnc/
+/.pnf*/
+/.pperf*/
+/.pt[0-9]*/
+/.pt_*/
 tmp/
 .tmp/
 .tmp/pytest/

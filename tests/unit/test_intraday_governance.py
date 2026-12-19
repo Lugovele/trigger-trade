@@ -30,6 +30,7 @@ from triggertrade.persistence import (
 from triggertrade.services.operator_auth import OperatorCommandAuthorizer
 from triggertrade.services.dual_lane_runtime import DualLaneRuntime
 from triggertrade.execution import PaperExecutionAdapter
+from triggertrade.trigger_sets import TriggerSetStatus
 from tests.unit.test_dual_lane_runtime import VolumeConfirmedMarketClient, _bootstrap_legacy_spot_sets, _runtime
 
 
@@ -225,7 +226,17 @@ def test_dashboard_readiness_and_pause_controls_render(tmp_path):
     from triggertrade.dashboard.read_model import DashboardReadModel
 
     db = tmp_path / "dashboard.sqlite3"
-    bootstrap_current_trigger_sets(TriggerSetStore(db), created_at="2026-09-01T00:00:00+00:00")
+    store = TriggerSetStore(db)
+    bootstrap_current_trigger_sets(store, created_at="2026-09-01T00:00:00+00:00")
+    assert DashboardReadModel(db).list_test_set_evidence() == ()
+    # The bundled candidate is archived by default; evidence needs an explicit TESTING set.
+    store.transition_status(
+        set_id="triggertrade-futures-candidate",
+        version="v2-test",
+        status=TriggerSetStatus.TESTING,
+        changed_at="2026-09-01T00:00:00+00:00",
+        reason="test fixture",
+    )
     model = DashboardReadModel(db)
     html = render_dashboard(model, initial_page="portfolio")
     evidence = model.list_test_set_evidence()[0]
@@ -233,7 +244,7 @@ def test_dashboard_readiness_and_pause_controls_render(tmp_path):
     assert evidence.readiness in {"COLLECTING", "EARLY"}
     assert "baseline comparison unavailable" in evidence.missing_evidence
     assert "Pause Entries" in html
-    assert "Pause new entries?" in html
+    assert "Pause Entries?" in html
     assert "BYBIT_API_SECRET" not in html
 
 

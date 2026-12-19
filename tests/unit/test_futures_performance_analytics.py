@@ -16,6 +16,20 @@ from triggertrade.dashboard.read_model import DashboardReadModel
 from triggertrade.execution.futures import PositionState
 from triggertrade.persistence.futures_accounting_store import FuturesAccountingStore
 from triggertrade.persistence.trigger_set_store import TriggerSetStore, bootstrap_current_trigger_sets
+from triggertrade.trigger_sets import TriggerSetStatus
+
+
+def _bootstrap_with_testing_candidate(db) -> None:
+    # The bundled candidate is archived by default; these tests need an explicit TESTING set.
+    store = TriggerSetStore(db)
+    bootstrap_current_trigger_sets(store)
+    store.transition_status(
+        set_id="triggertrade-futures-candidate",
+        version="v2-test",
+        status=TriggerSetStatus.TESTING,
+        changed_at="2026-09-05T00:00:00+00:00",
+        reason="test fixture",
+    )
 
 
 def test_core_metrics_win_rate_expectancy_profit_factor_fees_and_direction():
@@ -179,7 +193,7 @@ def test_sample_quality_warnings_and_recommendation_observations():
 
 def test_readiness_uses_accounting_closed_trades_when_tables_exist(tmp_path):
     db = tmp_path / "readiness.sqlite3"
-    bootstrap_current_trigger_sets(TriggerSetStore(db))
+    _bootstrap_with_testing_candidate(db)
     accounting = FuturesAccountingStore(db)
     result = close_futures_trade(
         trade_id="candidate-closed",
@@ -196,7 +210,7 @@ def test_readiness_uses_accounting_closed_trades_when_tables_exist(tmp_path):
 
 def test_dashboard_performance_uses_accounting_metrics_and_no_frontend_math(tmp_path):
     db = tmp_path / "dashboard-performance.sqlite3"
-    bootstrap_current_trigger_sets(TriggerSetStore(db))
+    _bootstrap_with_testing_candidate(db)
     accounting = FuturesAccountingStore(db)
     result = close_futures_trade(
         trade_id="perf-trade",

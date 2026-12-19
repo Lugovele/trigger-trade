@@ -15,6 +15,12 @@ from triggertrade.rules import TradingRulesService
 from triggertrade.services.operator_auth import OperatorCommandAuthorizer
 from tests.unit.test_dashboard_read_model import _empty_db, _position_record
 from tests.unit.test_instrument_catalog import _catalog_service
+from tests.unit.test_research_trigger_web_read import (
+    _FakeResearchSetRegistry,
+    _FakeTriggerRegistry,
+    _research_v1_rules,
+    _research_v1_sets,
+)
 from tests.unit.test_trading_rules_registry import _config
 
 
@@ -69,6 +75,8 @@ def dashboard_base_url(tmp_path):
         trading_rules_service=rules,
         instrument_catalog_service=catalog,
         operator_authorizer=OperatorCommandAuthorizer(db, auth_mode="local_dev_compat"),
+        trigger_registry=_FakeTriggerRegistry(_research_v1_rules()),
+        research_set_registry=_FakeResearchSetRegistry(_research_v1_sets()),
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -216,9 +224,8 @@ def test_e2e_trigger_metric_set_exact_version_navigation(dashboard_base_url):
         page.goto(f"{dashboard_base_url}/rules", wait_until="domcontentloaded")
         desktop = page.locator("#tt-desktop-reference")
 
-        desktop.locator('[data-page="research"]').click()
-        desktop.locator('[data-research-view="triggers"]').click()
-        desktop.locator("#research-triggers tbody tr.catalog-row").first.click()
+        desktop.locator('[data-config="triggers"]').click()
+        desktop.locator("#config-triggers tbody tr.catalog-row").first.click()
         trigger_title = desktop.locator("#triggerDetail .details-title, #trigger-details .details-title").inner_text()
         assert trigger_title
 
@@ -226,14 +233,13 @@ def test_e2e_trigger_metric_set_exact_version_navigation(dashboard_base_url):
         assert desktop.locator(".config-tab.active").inner_text() == "Metrics"
         assert desktop.locator("#metricDetail .details-title, #metric-details .details-title").inner_text()
 
-        desktop.locator('[data-page="research"]').click()
-        desktop.locator('[data-research-view="triggers"]').click()
-        desktop.locator("#research-triggers tbody tr.catalog-row").first.click()
+        desktop.locator('[data-config="triggers"]').click()
+        desktop.locator("#config-triggers tbody tr.catalog-row").first.click()
         desktop.locator("#triggerDetail .js-open-set, #trigger-details .js-open-set").first.click()
-        assert desktop.locator(".research-tab.active").inner_text() == "Sets"
+        assert desktop.locator(".config-tab.active").inner_text() == "Sets"
         assert "Set " in desktop.locator("#setDetail .details-id, #set-details .details-id").inner_text()
 
-        desktop.locator("#research-sets tbody tr.catalog-row").first.click()
+        desktop.locator("#config-sets tbody tr.catalog-row").first.click()
         desktop.locator("#setDetail .reference-link, #set-details .reference-link").first.click()
-        assert desktop.locator(".research-tab.active").inner_text() == "Triggers"
+        assert desktop.locator(".config-tab.active").inner_text() == "Triggers"
         assert "Trigger " in desktop.locator("#triggerDetail .details-id, #trigger-details .details-id").inner_text()

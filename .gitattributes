@@ -1,0 +1,2 @@
+# This file is pinned by SHA-256 over its exact bytes; Windows checkouts must keep LF.
+tools/research_v2/v2_research_harness.py text eol=lf

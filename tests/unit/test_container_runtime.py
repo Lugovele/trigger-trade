@@ -33,7 +33,7 @@ def test_deploy_script_can_target_web_worker_and_scheduler_roles():
     assert '[string[]] $Roles = @("web", "trading-worker", "scheduler")' in script
     assert '$AcrRepository = "triggertrade-web"' in script
     assert '"web" = "triggertrade-web-centralus"' in script
-    assert '"trading-worker" = "triggertrade-trading-worker-centralus"' in script
+    assert '"trading-worker" = "triggertrade-worker-uae"' in script
     assert '"scheduler" = "triggertrade-scheduler-centralus"' in script
     assert '$UserAssignedIdentity = "triggertrade-pull-id"' in script
     assert '"containerapp", "identity", "assign"' in script
@@ -72,10 +72,17 @@ def test_github_workflow_has_cloud_build_only_mode_before_deploy():
     assert "{{.Digest}}" not in workflow
     assert "Build-only mode complete" in workflow
     assert "Container Apps were not modified" in workflow
-    assert "if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy != 'true' }}" in workflow
-    assert workflow.count("if: ${{ github.event_name == 'push' || github.event.inputs.deploy == 'true' }}") >= 6
+    assert (
+        "if: ${{ github.event_name == 'push' || "
+        "(github.event_name == 'workflow_dispatch' && github.event.inputs.deploy != 'true') }}"
+    ) in workflow
+    # A push must only build: every deploying step requires an explicit manual dispatch.
+    assert "github.event_name == 'push' || github.event.inputs.deploy == 'true'" not in workflow
+    assert workflow.count(
+        "if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}"
+    ) == 6
     assert "triggertrade-web-centralus" in workflow
-    assert "triggertrade-trading-worker-centralus" in workflow
+    assert "triggertrade-worker-uae" in workflow
     assert "triggertrade-scheduler-centralus" in workflow
     assert "BYBIT_API_KEY=secretref:bybit-api-key" in workflow
     assert "BYBIT_API_SECRET=secretref:bybit-api-secret" in workflow

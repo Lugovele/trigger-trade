@@ -165,6 +165,16 @@ def test_operator_actions_create_factual_user_messages(tmp_path):
         )
         response = conn.getresponse()
         response.read()
+        assert response.status == HTTPStatus.BAD_REQUEST
+
+        conn.request(
+            "POST",
+            "/operator/close-one",
+            body=f"confirm=yes&token={token}&position_id=pos-1&symbol=BTCUSDT&idempotency_key=close-pos-1",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        response = conn.getresponse()
+        response.read()
         assert response.status == HTTPStatus.SERVICE_UNAVAILABLE
     finally:
         server.shutdown()

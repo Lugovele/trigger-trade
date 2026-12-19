@@ -231,8 +231,7 @@ def test_dashboard_startup_bootstraps_registry_before_read_only_render(tmp_path)
         server.server_close()
 
     model = server.read_model
-    sets_section = _html_section(html, 'id="research-sets"', 'id="page-research-detail"')
-    assert "No Trigger Sets registered yet." not in sets_section
+    assert "No Trigger Sets registered yet." not in html
     assert "No rule registry records yet." not in html
     assert "No recommendations registered yet." not in html
     assert any(row.set_id == "triggertrade-core-candidate" and row.version == "v2-test" for row in model.list_trigger_sets())
@@ -275,6 +274,7 @@ def test_production_dashboard_requires_durable_postgres_configuration(tmp_path):
 def test_production_dashboard_wires_canonical_postgres_configuration_registry(tmp_path, monkeypatch):
     registry = _FakeResearchConfigRegistry()
     monkeypatch.setattr("triggertrade.dashboard.__main__._research_config_registry_from_env", lambda env: registry)
+    monkeypatch.setattr("triggertrade.dashboard.__main__._research_set_registry_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._promotion_governance_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._operator_execution_bridge_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._research_demo_handoff_from_env", lambda env: None)
@@ -303,6 +303,7 @@ def test_production_dashboard_wires_canonical_postgres_configuration_registry(tm
 def test_web_process_role_wires_canonical_postgres_configuration_registry(tmp_path, monkeypatch):
     registry = _FakeResearchConfigRegistry()
     monkeypatch.setattr("triggertrade.dashboard.__main__._research_config_registry_from_env", lambda env: registry)
+    monkeypatch.setattr("triggertrade.dashboard.__main__._research_set_registry_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._promotion_governance_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._operator_execution_bridge_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._research_demo_handoff_from_env", lambda env: None)
@@ -326,6 +327,7 @@ def test_web_process_role_wires_canonical_postgres_configuration_registry(tmp_pa
 
 def test_production_dashboard_fails_closed_when_registry_wiring_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr("triggertrade.dashboard.__main__._research_config_registry_from_env", lambda env: None)
+    monkeypatch.setattr("triggertrade.dashboard.__main__._research_set_registry_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._promotion_governance_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._operator_execution_bridge_from_env", lambda env: None)
     monkeypatch.setattr("triggertrade.dashboard.__main__._research_demo_handoff_from_env", lambda env: None)
@@ -536,12 +538,6 @@ def test_bootstrap_fails_closed_on_existing_candidate_set_semantic_mismatch(tmp_
 
     with pytest.raises(TriggerSetStoreError, match="Version bump"):
         ensure_runtime_registry_initialized(db)
-
-
-def _html_section(html: str, start: str, end: str) -> str:
-    start_index = html.index(start)
-    end_index = html.index(end, start_index + len(start))
-    return html[start_index:end_index]
 
 
 def _bybit_demo_env():

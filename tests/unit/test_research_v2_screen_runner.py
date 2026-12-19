@@ -6,7 +6,6 @@ import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
-import shutil
 
 import pytest
 
@@ -35,6 +34,7 @@ from triggertrade.research_v2 import atr15, return_pct_points
 from triggertrade.research_v2_hypotheses import load_rv2_hb001_hypothesis_jobs
 from triggertrade.services.research_backtest_execution import ResearchV1BacktestLifecycleResult
 from triggertrade.set_engine import q18_export_text
+from tests.unit._workspace import fresh_workspace_dir
 
 
 def test_research_v2_screen_runner_cli_parsing() -> None:
@@ -2280,10 +2280,7 @@ def test_research_v2_screen_runner_rejects_hash_mismatch() -> None:
 
 def _case_dir(name: str) -> Path:
     root = Path("runtime") / "tmp" / "research_v2_screen_runner" / name
-    if root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
-    return root
+    return fresh_workspace_dir(root)
 
 
 def _dataset_manifest(tmp_path: Path, *, status: str = "DATA_READY") -> Path:
@@ -2294,6 +2291,8 @@ def _dataset_manifest(tmp_path: Path, *, status: str = "DATA_READY") -> Path:
     digest = sha256(data_file.read_bytes()).hexdigest()
     manifest = {
         "dataset_id": EXPECTED_DATASET_ID,
+        "screen_start": "2026-08-19T00:00:00Z",
+        "screen_end": "2026-08-26T00:00:00Z",
         "status": status,
         "validation": {"status": "PASS" if status == "DATA_READY" else "FAIL"},
         "coverage": {
@@ -2360,6 +2359,8 @@ def _dataset_manifest_with_candles(
         )
     manifest = {
         "dataset_id": EXPECTED_DATASET_ID,
+        "screen_start": "2026-08-19T00:00:00Z",
+        "screen_end": "2026-08-26T00:00:00Z",
         "status": "DATA_READY",
         "validation": {"status": "PASS"},
         "coverage": {
@@ -2405,6 +2406,8 @@ def _dataset_manifest_with_mark(tmp_path: Path, *, mark_price: Decimal) -> Path:
     mark_file.write_text(json.dumps([row]), encoding="utf-8")
     manifest = {
         "dataset_id": EXPECTED_DATASET_ID,
+        "screen_start": "2026-08-19T00:00:00Z",
+        "screen_end": "2026-08-26T00:00:00Z",
         "status": "DATA_READY",
         "validation": {"status": "PASS"},
         "files": [
@@ -2446,6 +2449,8 @@ def _dataset_manifest_with_mark_rows(tmp_path: Path, rows: list[tuple[str, str, 
     mark_file.write_text(json.dumps(payload), encoding="utf-8")
     manifest = {
         "dataset_id": EXPECTED_DATASET_ID,
+        "screen_start": "2026-08-19T00:00:00Z",
+        "screen_end": "2026-08-26T00:00:00Z",
         "status": "DATA_READY",
         "validation": {"status": "PASS"},
         "files": [
