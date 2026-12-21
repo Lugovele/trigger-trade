@@ -195,6 +195,14 @@ class F013EvaluationResult:
 
 
 @dataclass(frozen=True)
+class F013PreSubmissionCheck:
+    pending_validity: F013PendingValidity
+    reason_code: str | None
+    frozen_record_digest: str | None
+    evaluations: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
 class _FrozenCondition:
     condition_record_id: str
     decision_cycle_id: str
@@ -323,6 +331,33 @@ class F013PendingEntryMonitor:
             signal_payload=None,
             outbox_inserted=False,
             state_inserted=inserted,
+        )
+
+    def check_before_submission(self, request: F013EvaluationRequest) -> F013PreSubmissionCheck:
+        """Evaluate the frozen conditions of an entry that was not sent yet.
+
+        Same record, predicates and precedence as `evaluate`. There is no order, so this is not
+        monitoring: no monitor state and no signal. The caller stores the answer.
+        """
+
+        request = _validated_request(request)
+        if request.placement is not None or request.terminal is not None:
+            raise F013MonitorError("a check before submission has no placement and no terminal event")
+        frozen = self._load_frozen_condition(request.condition_record_id)
+        reason = _frozen_record_reason(request, frozen)
+        evaluations = tuple(_evaluate_conditions(frozen, request.observations)) if reason is None else ()
+        reason = reason or _unavailable_reason(evaluations)
+        if any(item.outcome is F013PredicateOutcome.TRUE for item in evaluations):
+            validity, reason_code = F013PendingValidity.INVALID, "F013_FROZEN_CONDITION_TRUE"
+        elif reason is not None:
+            validity, reason_code = F013PendingValidity.UNAVAILABLE, reason.value
+        else:
+            validity, reason_code = F013PendingValidity.VALID, None
+        return F013PreSubmissionCheck(
+            pending_validity=validity,
+            reason_code=reason_code,
+            frozen_record_digest=None if frozen is None else frozen.payload_digest,
+            evaluations=tuple(_evaluation_payload(item) for item in evaluations),
         )
 
     def _load_frozen_condition(self, condition_record_id: str) -> _FrozenCondition | None:

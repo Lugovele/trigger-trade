@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -61,6 +61,8 @@ class HistoricalSetResolution:
     result_payload: Mapping[str, Any]
     evidence_digest: str
     evidence_id: str
+    # Exact inputs of the resolution; not part of the certified evidence.
+    request: SetResultResolutionRequest | None = field(default=None, repr=False, compare=False)
 
 
 def resolve_research_v1_historical_set(
@@ -192,6 +194,7 @@ def resolve_research_v1_historical_set_from_trigger_evaluations(
         result_payload=record.result_payload,
         evidence_digest=evidence_digest,
         evidence_id=f"rv1-set-resolution-{evidence_digest[:24]}",
+        request=request,
     )
 
 

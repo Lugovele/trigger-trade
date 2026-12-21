@@ -13,7 +13,7 @@ from triggertrade.persistence import RuntimeHeartbeat
 from triggertrade.persistence.durable_messages import OutboxMessageRecord
 from triggertrade.persistence.postgres import PostgresConnectionFactory, PostgresUnitOfWork
 from triggertrade.persistence.postgres_runtime_store import PostgresRuntimeStore
-from triggertrade.services.owner_dispatch import OwnerDispatchBlocked, OwnerDispatchResult
+from triggertrade.services.owner_dispatch import CanonicalChainFactory, OwnerDispatchBlocked, OwnerDispatchResult
 from triggertrade.services.operator_execution_bridge import OPERATOR_EXECUTION_CONSUMER, OperatorExecutionExecutor
 from triggertrade.services.research_backtest_execution import RESEARCH_BACKTEST_CONSUMER, ResearchBacktestExecutionExecutor
 from triggertrade.services.research_demo_execution import RESEARCH_DEMO_CONSUMER, ResearchDemoExecutionExecutor
@@ -29,6 +29,8 @@ TRADING_WORKER_CONSUMERS = (
     RESEARCH_BACKTEST_CONSUMER,
     RESEARCH_DEMO_CONSUMER,
 )
+# Only the host loop of the canonical chain asks for this one.
+CANONICAL_CHAIN_CONSUMERS = ("Order Lifecycle",)
 
 
 class TradingWorkerBlocked(RuntimeError):
@@ -219,17 +221,19 @@ def build_target_trading_worker(
     operator_executor: OperatorExecutionExecutor | None = None,
     research_backtest_executor: ResearchBacktestExecutionExecutor | None = None,
     research_demo_executor: ResearchDemoExecutionExecutor | None = None,
+    canonical_chain: CanonicalChainFactory | None = None,
     worker_id: str | None = None,
     consumers: Iterable[str] = TRADING_WORKER_CONSUMERS,
     poll_seconds: float = 5.0,
 ) -> TargetTradingWorker:
     return TargetTradingWorker(
         runtime_store=runtime_store,
-        message_client_factory=lambda: _PostgresMessageClient(
+        message_client_factory=lambda: PostgresMessageClient(
             factory,
             operator_executor=operator_executor,
             research_backtest_executor=research_backtest_executor,
             research_demo_executor=research_demo_executor,
+            canonical_chain=canonical_chain,
         ),
         worker_id=worker_id,
         consumers=consumers,
@@ -237,7 +241,7 @@ def build_target_trading_worker(
     )
 
 
-class _PostgresMessageClient:
+class PostgresMessageClient:
     def __init__(
         self,
         factory: PostgresConnectionFactory,
@@ -245,8 +249,10 @@ class _PostgresMessageClient:
         operator_executor: OperatorExecutionExecutor | None = None,
         research_backtest_executor: ResearchBacktestExecutionExecutor | None = None,
         research_demo_executor: ResearchDemoExecutionExecutor | None = None,
+        canonical_chain: CanonicalChainFactory | None = None,
     ) -> None:
         self._factory = factory
+        self._canonical_chain = canonical_chain
         self._operator_executor = operator_executor
         self._research_backtest_executor = research_backtest_executor
         self._research_demo_executor = research_demo_executor
@@ -278,6 +284,7 @@ class _PostgresMessageClient:
                 operator_executor=self._operator_executor,
                 research_backtest_executor=self._research_backtest_executor,
                 research_demo_executor=self._research_demo_executor,
+                canonical_chain=self._canonical_chain,
             ).dispatch(message, ack_worker_id=ack_worker_id, lease_guard=lease_guard)
 
     def recover_startup_research_demos(self) -> int:
@@ -302,7 +309,7 @@ def _worker_id(value: str | None) -> str:
 
 def _consumer_name(value: str) -> str:
     raw = str(value).strip()
-    if raw not in TRADING_WORKER_CONSUMERS:
+    if raw not in (*TRADING_WORKER_CONSUMERS, *CANONICAL_CHAIN_CONSUMERS):
         raise ValueError(f"unsupported trading worker consumer: {value!r}")
     return raw
 

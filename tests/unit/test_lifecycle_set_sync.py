@@ -11,6 +11,7 @@ def placed_event_payload(*, event_id: str = "order-event-1", lifecycle_revision:
     return build_order_event_from_submission(
         fake_submission_record(lifecycle_state="SUBMITTED", exchange_order_id="exchange-1"),
         event_id=event_id,
+        event_type="ORDER_ACCEPTED",
         occurred_at="2026-09-14T12:00:00Z",
         lifecycle_revision=lifecycle_revision,
     ).payload

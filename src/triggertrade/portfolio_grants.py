@@ -114,17 +114,6 @@ def evaluate_portfolio_grant(
     gate_results: dict[str, dict[str, Any]] = {}
     reasons: list[str] = []
 
-    if portfolio_state.health is not PortfolioHealth.LIVE:
-        gate_results["portfolio_state"] = _gate("UNAVAILABLE", "PORTFOLIO_STATE_UNAVAILABLE")
-        return _evaluation(
-            grant_decision_id=grant_decision_id,
-            status=PortfolioGrantStatus.UNAVAILABLE,
-            reasons=("PORTFOLIO_STATE_UNAVAILABLE",),
-            gate_results=gate_results,
-            approved_decision=parsed_decision,
-            capital_grant=None,
-        )
-
     coin_state = _coin_state(portfolio_state, symbol)
     if coin_state is None:
         gate_results["coin_state"] = _gate("UNAVAILABLE", "PORTFOLIO_COIN_STATE_UNAVAILABLE")
@@ -137,13 +126,31 @@ def evaluate_portfolio_grant(
             capital_grant=None,
         )
 
-    global_committed = _bucket_commitment(portfolio_state.global_buckets.to_payload())
+    if portfolio_state.health_of(symbol) is not PortfolioHealth.LIVE:
+        gate_results["portfolio_state"] = _gate("UNAVAILABLE", "PORTFOLIO_STATE_UNAVAILABLE")
+        return _evaluation(
+            grant_decision_id=grant_decision_id,
+            status=PortfolioGrantStatus.UNAVAILABLE,
+            reasons=("PORTFOLIO_STATE_UNAVAILABLE",),
+            gate_results=gate_results,
+            approved_decision=parsed_decision,
+            capital_grant=None,
+        )
+
+    # Capacity released by another coin counts as used until that coin is confirmed.
+    global_committed = _bucket_commitment(portfolio_state.global_buckets.to_payload()) + parse_decimal_text(
+        portfolio_state.unconfirmed_released_capital
+    )
     coin_committed = _bucket_commitment(coin_state.buckets.to_payload())
     global_cap = parse_decimal_text(policy.global_position_cap)
     coin_cap = parse_decimal_text(policy.coin_allocation_cap)
     free_global = global_cap - global_committed
     free_coin = coin_cap - coin_committed
-    remaining_global_slots = policy.max_open_positions - portfolio_state.global_buckets.committed_tranches
+    remaining_global_slots = (
+        policy.max_open_positions
+        - portfolio_state.global_buckets.committed_tranches
+        - portfolio_state.unconfirmed_released_tranches
+    )
     remaining_coin_slots = policy.max_positions_per_coin - coin_state.buckets.committed_tranches
 
     candidate = None

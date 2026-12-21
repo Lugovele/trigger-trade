@@ -65,6 +65,11 @@ class CoinPortfolioState:
     symbol: str
     buckets: CommitmentBuckets = field(default_factory=CommitmentBuckets)
     cooldown_until: str | None = None
+    # Confirmation of this coin alone; the portfolio health stands for the whole account.
+    health: PortfolioHealth = PortfolioHealth.LIVE
+    # Released by Order Events, but not yet confirmed by account facts: other coins may not use it.
+    unconfirmed_released_capital: str = "0"
+    unconfirmed_released_tranches: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.symbol, str) or not self.symbol:
@@ -72,9 +77,24 @@ class CoinPortfolioState:
         object.__setattr__(self, "symbol", self.symbol.upper())
         if self.cooldown_until is not None and (not isinstance(self.cooldown_until, str) or not self.cooldown_until):
             raise PortfolioStateError("cooldown_until must be a non-empty timestamp or null")
+        object.__setattr__(self, "health", PortfolioHealth(self.health))
+        released = _decimal_text(self.unconfirmed_released_capital, field="unconfirmed_released_capital")
+        object.__setattr__(self, "unconfirmed_released_capital", released)
+        tranches = self.unconfirmed_released_tranches
+        if not isinstance(tranches, int) or isinstance(tranches, bool) or tranches < 0:
+            raise PortfolioStateError("unconfirmed_released_tranches must be a nonnegative integer")
+        if self.health is PortfolioHealth.LIVE and (released != "0" or tranches):
+            raise PortfolioStateError("a confirmed coin has no unconfirmed released capacity")
 
     def to_payload(self) -> dict[str, Any]:
         payload = {"symbol": self.symbol, **self.buckets.to_payload(), "cooldown_until": self.cooldown_until}
+        if self.health is not PortfolioHealth.LIVE:
+            # A confirmed coin keeps the payload and the digest it had before this field existed.
+            payload["confirmation"] = {
+                "health": self.health.value,
+                "unconfirmed_released_capital": self.unconfirmed_released_capital,
+                "unconfirmed_released_tranches": self.unconfirmed_released_tranches,
+            }
         return payload
 
     @classmethod
@@ -83,6 +103,7 @@ class CoinPortfolioState:
             symbol=str(payload["symbol"]),
             buckets=CommitmentBuckets.from_payload(payload),
             cooldown_until=payload.get("cooldown_until"),
+            **payload.get("confirmation", {}),
         )
 
 
@@ -112,6 +133,31 @@ class PortfolioState:
             raise PortfolioStateError("reason_code must be a non-empty string or null")
         if self.evidence_id is not None and (not isinstance(self.evidence_id, str) or not self.evidence_id):
             raise PortfolioStateError("evidence_id must be a non-empty string or null")
+
+    def health_of(self, symbol: str) -> PortfolioHealth:
+        """Health that decides about new exposure of one coin."""
+
+        if self.health is not PortfolioHealth.LIVE:
+            return self.health
+        coin = next((item for item in self.coins if item.symbol == symbol.upper()), None)
+        return PortfolioHealth.STALE if coin is None else coin.health
+
+    @property
+    def fully_confirmed(self) -> bool:
+        return self.health is PortfolioHealth.LIVE and all(
+            coin.health is PortfolioHealth.LIVE for coin in self.coins
+        )
+
+    @property
+    def unconfirmed_released_capital(self) -> str:
+        """Counts against the global cap until the coin that released it is confirmed."""
+
+        total = sum((Decimal(coin.unconfirmed_released_capital) for coin in self.coins), Decimal("0"))
+        return _decimal_text(str(total), field="unconfirmed_released_capital")
+
+    @property
+    def unconfirmed_released_tranches(self) -> int:
+        return sum(coin.unconfirmed_released_tranches for coin in self.coins)
 
     def to_payload(self) -> dict[str, Any]:
         return {

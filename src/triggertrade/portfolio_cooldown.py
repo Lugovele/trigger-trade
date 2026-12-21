@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -98,7 +98,7 @@ def apply_order_event_to_cooldown_pin(pin: CooldownPin, order_event: dict[str, A
     _require_attempt_match(pin, body)
     revision = _revision(body)
     if pin.last_lifecycle_revision is not None and revision < pin.last_lifecycle_revision:
-        return pin
+        return _with_older_acceptance(pin, body)
     integrity_state = body["entry_acceptance_integrity"]["state"]
     if pin.cooldown_state == CooldownState.UNRESOLVED_CONFLICT and integrity_state != "RESOLVED":
         return _replace_from_event(
@@ -144,6 +144,7 @@ def apply_order_event_to_cooldown_pin(pin: CooldownPin, order_event: dict[str, A
         "CANCEL_PENDING",
         "CLOSE_PENDING",
         "RECONCILING",
+        "MANUAL_INTERVENTION_REQUIRED",
     }:
         return _replace_from_event(
             pin,
@@ -161,6 +162,26 @@ def apply_order_event_to_cooldown_pin(pin: CooldownPin, order_event: dict[str, A
         cooldown_until=pin.cooldown_until,
         cleared_at=pin.cleared_at,
     )
+
+
+def _with_older_acceptance(pin: CooldownPin, body: dict[str, Any]) -> CooldownPin:
+    """An older event may only prove a missing acceptance time or contradict the known one."""
+
+    if pin.cooldown_state in {CooldownState.CLEARED, CooldownState.UNRESOLVED_CONFLICT}:
+        return pin
+    if body["entry_acceptance_status"] != "PROVEN":
+        return pin
+    accepted_at = _text(body.get("entry_accepted_at"), field="entry_accepted_at")
+    if pin.entry_accepted_at is None:
+        return replace(
+            pin,
+            cooldown_state=CooldownState.ACTIVE,
+            entry_accepted_at=accepted_at,
+            cooldown_until=_add_seconds(accepted_at, pin.pinned_cooldown_duration_seconds),
+        )
+    if _parse_time(pin.entry_accepted_at) != _parse_time(accepted_at):
+        return replace(pin, cooldown_state=CooldownState.UNRESOLVED_CONFLICT, cooldown_until=None)
+    return pin
 
 
 def cooldown_gate_for_pins(symbol: str, pins: tuple[CooldownPin, ...], *, as_of: str) -> CooldownGate:

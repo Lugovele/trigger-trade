@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -58,6 +59,16 @@ class DispatchLeaseGuard(Protocol):
     def assert_active(self) -> None: ...
 
 
+class CanonicalChainRoutes(Protocol):
+    def handles(self, route: tuple[str, str, str, str]) -> bool: ...
+
+    def handle(self, message: OutboxMessageRecord) -> str: ...
+
+
+# Builds the chain handlers on the connection of the current message transaction.
+CanonicalChainFactory = Callable[[Any], CanonicalChainRoutes]
+
+
 class CanonicalOwnerDispatcher:
     """Dispatch only routes whose downstream owner effect is source-complete."""
 
@@ -68,8 +79,10 @@ class CanonicalOwnerDispatcher:
         operator_executor: OperatorExecutionExecutor | None = None,
         research_backtest_executor: ResearchBacktestExecutionExecutor | None = None,
         research_demo_executor: ResearchDemoExecutionExecutor | None = None,
+        canonical_chain: CanonicalChainFactory | None = None,
     ) -> None:
         self._connection = connection
+        self._canonical_chain = None if canonical_chain is None else canonical_chain(connection)
         self._messages = DurableMessageStore(connection)
         self._operator_executor = operator_executor
         self._research_backtest_executor = research_backtest_executor
@@ -122,6 +135,8 @@ class CanonicalOwnerDispatcher:
 
     def _dispatch_payload_complete_route(self, message: OutboxMessageRecord) -> str:
         route = (message.producer, message.consumer, message.message_type, message.message_version)
+        if self._canonical_chain is not None and self._canonical_chain.handles(route):
+            return self._canonical_chain.handle(message)
         if route == ("Position", "Lifecycle", "ORDER_SPEC", "5"):
             return self._try_lifecycle_start_from_order_spec(message.payload)
         if route == ("Portfolio", "Lifecycle", "SUBMIT_AUTHORIZED", "5"):

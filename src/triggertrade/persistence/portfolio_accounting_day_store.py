@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 from typing import Any
@@ -11,7 +11,9 @@ from triggertrade.canonical_json import canonical_json_digest, canonical_json_te
 from triggertrade.portfolio_accounting_day import (
     PortfolioAccountingDay,
     PortfolioAccountingDayError,
+    RolloverState,
     apply_final_result_to_day,
+    evaluate_daily_loss_gate,
     latch_daily_loss,
     record_live_metrics,
 )
@@ -117,6 +119,86 @@ class PortfolioAccountingDayStore:
         if replayed.base_identity_digest != base_identity_digest:
             raise PortfolioAccountingDayConflict("accounting day already exists with different content")
         return replayed, False
+
+    def prove_base_once(
+        self,
+        proven: PortfolioAccountingDay,
+        *,
+        daily_loss_enabled: bool,
+        daily_loss_limit_pct: str | None,
+        proven_at: str,
+    ) -> PortfolioAccountingDayRecord:
+        """Give a RECONCILING day its base. Results posted meanwhile are replayed for the latch."""
+
+        if proven.rollover_state is not RolloverState.PROVEN:
+            raise PostgresPersistenceError("only a proven base can complete an accounting day")
+        current = self.get_day(
+            portfolio_id=proven.portfolio_id, accounting_day_id=proven.accounting_day_id, for_update=True
+        )
+        if current is None:
+            return self.record_day(proven)[0]
+        if current.day.rollover_state is RolloverState.PROVEN:
+            if current.base_identity_digest != canonical_json_digest(_base_identity(proven)):
+                raise PortfolioAccountingDayConflict("accounting day already exists with different content")
+            return current
+        day = replace(
+            current.day,
+            rollover_state=RolloverState.PROVEN,
+            daily_portfolio_base=proven.daily_portfolio_base,
+            base_evidence=proven.base_evidence,
+        )
+        running = replace(day, daily_realized_pnl="0")
+        for result in self._list_results(day):
+            running = apply_final_result_to_day(
+                running, realized_pnl=result.realized_pnl, result_id=result.result_id, tranche_id=result.tranche_id
+            )
+            gate = evaluate_daily_loss_gate(
+                running,
+                enabled=daily_loss_enabled,
+                daily_loss_limit_pct=daily_loss_limit_pct,
+                evaluated_at=proven_at,
+            )
+            if gate.blocked:
+                day = latch_daily_loss(day, latched_at=proven_at)
+                break
+        identity = _base_identity(day)
+        evidence = day.to_payload()["portfolio_accounting_day"]["base_evidence"]
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE triggertrade_portfolio_accounting_days
+                SET rollover_state = %s,
+                    daily_portfolio_base = %s,
+                    base_evidence_id = %s,
+                    base_evidence_source = %s,
+                    base_evidence_json = %s::jsonb,
+                    base_identity_json = %s::jsonb,
+                    base_identity_digest = %s
+                WHERE portfolio_id = %s AND accounting_day_id = %s
+                """,
+                (
+                    day.rollover_state.value,
+                    day.daily_portfolio_base,
+                    evidence["evidence_id"],
+                    evidence["source"],
+                    canonical_json_text(evidence),
+                    canonical_json_text(identity),
+                    canonical_json_digest(identity),
+                    day.portfolio_id,
+                    day.accounting_day_id,
+                ),
+            )
+        return self._update_day(day)
+
+    def _list_results(self, day: PortfolioAccountingDay) -> tuple[PortfolioDayResultRecord, ...]:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                _SELECT_RESULT
+                + " WHERE portfolio_id = %s AND accounting_day_id = %s ORDER BY created_at, delivered_at, result_id",
+                (day.portfolio_id, day.accounting_day_id),
+            )
+            rows = cursor.fetchall()
+        return tuple(_result_record_from_row(row) for row in rows)
 
     def update_live_metrics(
         self,

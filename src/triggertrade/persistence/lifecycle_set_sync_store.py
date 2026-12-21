@@ -110,6 +110,22 @@ class LifecycleSetSyncStore:
             row = cursor.fetchone()
         return None if row is None else _record_from_row(row)
 
+    def list_pending(self) -> tuple[LifecycleSetSyncRecord, ...]:
+        """Accepted entries without a terminal entry event; their payload is the placement."""
+
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                _SELECT_SYNC
+                + """
+                WHERE placement_lifecycle_revision IS NOT NULL
+                  AND (terminal_lifecycle_revision IS NULL
+                       OR terminal_lifecycle_revision < placement_lifecycle_revision)
+                ORDER BY decision_cycle_id
+                """
+            )
+            rows = cursor.fetchall()
+        return tuple(_record_from_row(row) for row in rows)
+
     def _upsert_placed(self, sync: LifecycleSetSync) -> tuple[LifecycleSetSyncRecord, bool]:
         body = sync.body
         with self._connection.cursor() as cursor:

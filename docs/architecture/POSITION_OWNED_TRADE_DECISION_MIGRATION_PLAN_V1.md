@@ -1,5 +1,7 @@
 # Position-owned trade decision — implementation migration plan V1
 
+> **WITHDRAWN.** Superseded by [methodology revision v1.2.18](../trading-methodology/revisions/v1.2.18/README.md). Kept as history.
+
 **Documentation only.** Owner-approved methodology target: `docs/trading-methodology/revisions/v1.2.17/`. This plan authorizes no code, schema, migration, replay, backtest or historical-artifact change. v1.2.15/v1.2.16 and MARKET_HANDOFF v4/APPROVE_REJECT v5 remain historically identifiable and operationally distinct until a future implementation is reviewed and deployed.
 
 ## Required implementation areas

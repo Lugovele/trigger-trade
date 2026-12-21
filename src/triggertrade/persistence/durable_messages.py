@@ -194,6 +194,19 @@ class DurableMessageStore:
             row = cursor.fetchone()
         return None if row is None else _outbox_from_row(row)
 
+    def has_undelivered(self, *, consumer: str, message_type: str) -> bool:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM triggertrade_outbox_messages
+                    WHERE consumer = %s AND message_type = %s AND status <> 'CONSUMED'
+                )
+                """,
+                (consumer, message_type),
+            )
+            return bool(cursor.fetchone()[0])
+
     def claim_outbox(
         self,
         *,
@@ -201,9 +214,12 @@ class DurableMessageStore:
         worker_id: str,
         limit: int = 1,
         lock_seconds: int = 60,
+        message_type: str | None = None,
     ) -> tuple[OutboxMessageRecord, ...]:
         consumer = _stable_text(consumer, field="consumer")
         worker_id = _stable_text(worker_id, field="worker_id")
+        if message_type is not None:
+            message_type = _stable_text(message_type, field="message_type")
         if limit < 1 or limit > 100:
             raise PostgresPersistenceError("claim limit must be between 1 and 100")
         if lock_seconds < 1 or lock_seconds > 3600:
@@ -215,6 +231,7 @@ class DurableMessageStore:
                     SELECT message_id
                     FROM triggertrade_outbox_messages
                     WHERE consumer = %s
+                      AND (%s::text IS NULL OR message_type = %s)
                       AND available_at <= now()
                       AND (
                           status = 'PENDING'
@@ -241,7 +258,7 @@ class DurableMessageStore:
                     outbox.created_at, outbox.locked_by, outbox.locked_at,
                     outbox.lock_expires_at, outbox.consumed_at
                 """,
-                (consumer, limit, worker_id, lock_seconds),
+                (consumer, message_type, message_type, limit, worker_id, lock_seconds),
             )
             rows = cursor.fetchall()
         return tuple(_outbox_from_row(row) for row in rows)

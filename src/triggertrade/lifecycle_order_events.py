@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -129,6 +130,76 @@ def build_closed_order_event_from_submission(
         "no_competing_execution_authority": True,
     }
     body["external_cause"] = external_cause
+    body["financial_result"] = financial_result
+    return validate_order_event(payload)
+
+
+def build_tranche_order_event(
+    *,
+    identity: Mapping[str, str],
+    event_id: str,
+    event_type: str,
+    occurred_at: str,
+    lifecycle_revision: int,
+    client_order_link_id: str,
+    exchange_order_id: str | None,
+    close_intent_id: str | None,
+    lifecycle_state: str,
+    exposure_qty: str,
+    cumulative_entry_filled_qty: str,
+    remaining_entry_qty: str,
+    close_intent_active: bool,
+    close_commitment_quantity_basis: str | None,
+    entry_terminal: bool,
+    acceptance: Mapping[str, str] | None,
+    financial_result: dict[str, Any] | None = None,
+) -> LifecycleOrderEvent:
+    """Build one logical Order Event from the cumulative facts of a tranche."""
+
+    closed = lifecycle_state == "CLOSED"
+    if closed != (financial_result is not None):
+        raise LifecycleOrderEventError("a final financial result belongs only to CLOSED")
+    if closed:
+        _validate_final_result(financial_result=financial_result, tranche_id=identity["tranche_id"])
+        _zero_decimal(exposure_qty, field="exposure_qty")
+    if acceptance is not None:
+        status = "PROVEN"
+    else:
+        status = "NOT_APPLICABLE" if exchange_order_id is None else "UNAVAILABLE"
+    payload = _logical_payload(
+        **identity,
+        event_id=event_id,
+        event_type=event_type,
+        occurred_at=occurred_at,
+        lifecycle_revision=lifecycle_revision,
+        client_order_link_id=client_order_link_id,
+        exchange_order_id=exchange_order_id,
+        lifecycle_state=lifecycle_state,
+        entry_accepted_at=None if acceptance is None else acceptance["accepted_at"],
+        entry_acceptance_status=status,
+        entry_acceptance_provenance=None
+        if acceptance is None
+        else {key: value for key, value in acceptance.items() if key != "accepted_at"},
+    )
+    body = payload["order_event"]
+    body["order_leg"]["close_intent_id"] = close_intent_id
+    for field, value in (
+        ("exposure_qty", exposure_qty),
+        ("cumulative_entry_filled_qty", cumulative_entry_filled_qty),
+        ("remaining_entry_qty", remaining_entry_qty),
+    ):
+        body[field] = _decimal_text(value, field=field, allow_negative=False)
+    body["close_intent_active"] = close_intent_active
+    body["close_commitment_quantity_basis"] = close_commitment_quantity_basis
+    ended = lifecycle_state in {"CLOSED", "CANCELLED_ZERO_FILL", "SUBMISSION_FAILED"}
+    body["terminal_predicates"] = {
+        "logical_exposure_zero": _decimal(exposure_qty, field="exposure_qty") == 0,
+        "entry_remainder_terminal": entry_terminal,
+        "children_terminal_or_disabled": ended,
+        "close_intent_resolved": closed,
+        "financial_finality_established": closed,
+        "no_competing_execution_authority": ended,
+    }
     body["financial_result"] = financial_result
     return validate_order_event(payload)
 

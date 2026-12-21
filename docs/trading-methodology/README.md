@@ -2,23 +2,24 @@
 
 ## Owner-approved responsibility revision
 
-**Current canonical methodology revision for new designs:** `v1.2.17`.
+**Current canonical methodology revision:** `v1.2.19`.
 
-The canonical **documentation target** for trade-decision ownership is
-[`revisions/v1.2.17/README.md`](revisions/v1.2.17/README.md). It supersedes
-the specific Set/Position/Market Handoff responsibility clauses identified
-there. Position Rules owns final LONG/SHORT/NO TRADE, Entry, SL, TP and
-post-grant quantity. Set owns market-situation analysis and does not bind a
-trade side. Active runtime paths still implement the earlier contract
-versions. Inactive, explicit opt-in v1.2.17 schemas and code exist, but they
-are incomplete and not activated. Do not interpret this documentation
-revision as runtime conformance.
+[`revisions/v1.2.19/README.md`](revisions/v1.2.19/README.md) is binding: an
+Order Event stops only its own coin until that coin is confirmed, and Set is
+asked about the frozen conditions before every order is sent. It retains
+[`revisions/v1.2.18/README.md`](revisions/v1.2.18/README.md) in full. Set
+owns the LONG/SHORT side as part of the matched situation; the side is
+immutable downstream. Position Rules approves or rejects the opportunity and
+owns Entry, SL, TP, quantity and leverage. MARKET_HANDOFF v4 and
+APPROVE_REJECT v5 are the normative contracts. One situation creates at most
+one decision cycle until the Set re-arms.
+
+Revision v1.2.17, which had moved the side to Position, is withdrawn. Its
+documents, schemas and code remain only as inactive history.
 
 The complete v1.2.15 frozen baseline remains identifiable at Git commit
-`e3aaa67`. Commit `5a2b6c2` added
-the subsequent v1.2.16 market-data as-of contract change; v1.2.17 retains
-that unrelated change. Earlier clauses remain historical evidence and are
-not binding where the v1.2.17 revision explicitly supersedes them.
+`e3aaa67`. Commit `5a2b6c2` added the subsequent v1.2.16 market-data as-of
+contract change, which v1.2.18 and v1.2.19 retain.
 
 ## Historical baseline metadata
 

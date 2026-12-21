@@ -92,6 +92,35 @@ def test_portfolio_health_transitions_preserve_unresolved_local_commitments():
     assert live.coins[0].buckets.held_committed_capital == "10"
 
 
+def test_coin_confirmation_is_separate_from_the_account_and_keeps_old_payloads():
+    confirmed = CoinPortfolioState(symbol="SOLUSDT")
+    assert "confirmation" not in confirmed.to_payload()
+    waiting = CoinPortfolioState(
+        symbol="BTCUSDT",
+        health=PortfolioHealth.RECONCILING,
+        unconfirmed_released_capital="50",
+        unconfirmed_released_tranches=1,
+    )
+    assert CoinPortfolioState.from_payload(waiting.to_payload()) == waiting
+    state = PortfolioState(
+        portfolio_id="portfolio-1",
+        revision=1,
+        health=PortfolioHealth.LIVE,
+        as_of="2026-12-20T00:00:00Z",
+        coins=(confirmed, waiting),
+    )
+    assert state.health_of("SOLUSDT") is PortfolioHealth.LIVE
+    assert state.health_of("BTCUSDT") is PortfolioHealth.RECONCILING
+    # A coin that Portfolio does not know is not confirmed.
+    assert state.health_of("ETHUSDT") is PortfolioHealth.STALE
+    assert not state.fully_confirmed
+    assert (state.unconfirmed_released_capital, state.unconfirmed_released_tranches) == ("50", 1)
+    stale = mark_stale(state=state, as_of="2026-12-20T00:05:00Z", evidence_id="stale-1", reason_code="TEST")
+    assert stale.health_of("SOLUSDT") is PortfolioHealth.STALE
+    with pytest.raises(PortfolioStateError):
+        CoinPortfolioState(symbol="SOLUSDT", unconfirmed_released_tranches=1)
+
+
 def test_portfolio_state_digest_is_stable_after_round_trip_reconstruction():
     state = mark_reconciling(
         state=initial_portfolio_state(portfolio_id="portfolio-main", as_of=NOW),

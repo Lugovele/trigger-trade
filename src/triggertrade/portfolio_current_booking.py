@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Any
 
 from triggertrade.contracts import ContractError, TargetContract, parse_contract
-from triggertrade.portfolio_state import PortfolioHealth, PortfolioState
+from triggertrade.portfolio_state import CommitmentBuckets, PortfolioHealth, PortfolioState
 from triggertrade.submit_authorizations import SubmitAuthorizationError, build_submit_authorized
 
 
@@ -110,7 +110,7 @@ def evaluate_current_portfolio_booking(
     gate_results: dict[str, dict[str, Any]] = {}
     reasons: list[str] = []
 
-    _state_gate(portfolio_state, gate_results=gate_results, reasons=reasons)
+    _state_gate(portfolio_state, symbol=symbol, gate_results=gate_results, reasons=reasons)
     _capital_gates(
         portfolio_state,
         symbol=symbol,
@@ -212,12 +212,15 @@ def _validate_identity(*, grant: Mapping[str, Any], construction: Mapping[str, A
         raise PortfolioCurrentBookingError("current booking requires CONSTRUCTED outcome")
 
 
-def _state_gate(state: PortfolioState, *, gate_results: dict[str, dict[str, Any]], reasons: list[str]) -> None:
-    if state.health is not PortfolioHealth.LIVE:
-        gate_results["portfolio_state"] = {"status": "UNAVAILABLE", "health": state.health.value}
+def _state_gate(
+    state: PortfolioState, *, symbol: str, gate_results: dict[str, dict[str, Any]], reasons: list[str]
+) -> None:
+    health = state.health_of(symbol)
+    if health is not PortfolioHealth.LIVE:
+        gate_results["portfolio_state"] = {"status": "UNAVAILABLE", "health": health.value}
         reasons.append("PORTFOLIO_STATE_UNAVAILABLE")
         return
-    gate_results["portfolio_state"] = {"status": "PASS", "health": state.health.value}
+    gate_results["portfolio_state"] = {"status": "PASS", "health": health.value}
 
 
 def _capital_gates(
@@ -230,14 +233,16 @@ def _capital_gates(
     reasons: list[str],
 ) -> None:
     held = _decimal(held_capital, field="held_committed_capital")
-    global_held = _decimal(state.global_buckets.held_committed_capital, field="global_held")
-    global_after = global_held + held
+    # Capacity released by another coin counts as used until that coin is confirmed.
+    global_committed = _committed_capital(state.global_buckets) + Decimal(state.unconfirmed_released_capital)
+    global_tranches = state.global_buckets.committed_tranches + state.unconfirmed_released_tranches
+    global_after = global_committed + held
     global_cap = _decimal(policy.global_position_cap, field="global_position_cap")
     if global_after > global_cap:
         gate_results["global_capital"] = {
             "status": "BLOCKED",
             "configured": policy.global_position_cap,
-            "current": state.global_buckets.held_committed_capital,
+            "current": _decimal_text(global_committed),
             "held_committed_capital": _decimal_text(held),
             "after": _decimal_text(global_after),
         }
@@ -246,7 +251,7 @@ def _capital_gates(
         gate_results["global_capital"] = {
             "status": "PASS",
             "configured": policy.global_position_cap,
-            "current": state.global_buckets.held_committed_capital,
+            "current": _decimal_text(global_committed),
             "held_committed_capital": _decimal_text(held),
             "after": _decimal_text(global_after),
         }
@@ -255,20 +260,20 @@ def _capital_gates(
     if coin is None:
         gate_results["coin_state"] = {"status": "UNAVAILABLE", "symbol": symbol}
         reasons.append("COIN_STATE_UNAVAILABLE")
-        coin_held = Decimal("0")
+        coin_committed = Decimal("0")
         coin_tranches = 0
     else:
         gate_results["coin_state"] = {"status": "PASS", "symbol": symbol}
-        coin_held = _decimal(coin.buckets.held_committed_capital, field="coin_held")
+        coin_committed = _committed_capital(coin.buckets)
         coin_tranches = coin.buckets.committed_tranches
 
-    coin_after = coin_held + held
+    coin_after = coin_committed + held
     coin_cap = _decimal(policy.coin_allocation_cap, field="coin_allocation_cap")
     if coin_after > coin_cap:
         gate_results["coin_capital"] = {
             "status": "BLOCKED",
             "configured": policy.coin_allocation_cap,
-            "current": _decimal_text(coin_held),
+            "current": _decimal_text(coin_committed),
             "held_committed_capital": _decimal_text(held),
             "after": _decimal_text(coin_after),
         }
@@ -277,25 +282,25 @@ def _capital_gates(
         gate_results["coin_capital"] = {
             "status": "PASS",
             "configured": policy.coin_allocation_cap,
-            "current": _decimal_text(coin_held),
+            "current": _decimal_text(coin_committed),
             "held_committed_capital": _decimal_text(held),
             "after": _decimal_text(coin_after),
         }
 
-    if state.global_buckets.committed_tranches + 1 > policy.max_open_positions:
+    if global_tranches + 1 > policy.max_open_positions:
         gate_results["global_slots"] = {
             "status": "BLOCKED",
             "configured": policy.max_open_positions,
-            "current": state.global_buckets.committed_tranches,
-            "after": state.global_buckets.committed_tranches + 1,
+            "current": global_tranches,
+            "after": global_tranches + 1,
         }
         reasons.append("GLOBAL_SLOT_LIMIT_EXCEEDED")
     else:
         gate_results["global_slots"] = {
             "status": "PASS",
             "configured": policy.max_open_positions,
-            "current": state.global_buckets.committed_tranches,
-            "after": state.global_buckets.committed_tranches + 1,
+            "current": global_tranches,
+            "after": global_tranches + 1,
         }
 
     if coin_tranches + 1 > policy.max_positions_per_coin:
@@ -313,6 +318,17 @@ def _capital_gates(
             "current": coin_tranches,
             "after": coin_tranches + 1,
         }
+
+
+def _committed_capital(buckets: CommitmentBuckets) -> Decimal:
+    """Holds, live entries, filled positions and closing tranches all use the same capital."""
+
+    return (
+        _decimal(buckets.held_committed_capital, field="held_committed_capital")
+        + _decimal(buckets.reserved_committed_capital, field="reserved_committed_capital")
+        + _decimal(buckets.filled_committed_capital, field="filled_committed_capital")
+        + _decimal(buckets.closing_retained_committed_capital, field="closing_retained_committed_capital")
+    )
 
 
 def _boolean_gate(

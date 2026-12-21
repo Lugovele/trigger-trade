@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any
 
 from triggertrade.backtest.models import HistoricalCandle
@@ -3014,6 +3015,8 @@ def _candle_id(candle: HistoricalCandle | AggregatedHistoricalCandle) -> str:
     return _raw_candle_id(candle)
 
 
+# Pure digest of an immutable candle; one evaluation reads the same candles many times.
+@lru_cache(maxsize=131_072)
 def _raw_candle_id(candle: HistoricalCandle) -> str:
     basis = {
         "symbol": candle.symbol.upper(),

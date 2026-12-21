@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import uuid
 
@@ -161,6 +162,20 @@ def test_b8b_unavailable_state_is_distinct_from_blocked():
     assert evaluation.capital_grant is None
 
 
+def test_coin_that_portfolio_does_not_know_gets_no_grant():
+    evaluation = evaluate_portfolio_grant(
+        grant_decision_id="grant-decision-1",
+        capital_grant_id="grant-1",
+        approved_decision=approved_decision(),
+        portfolio_state=replace(portfolio_state(), coins=()),
+        policy=policy_for(),
+        venue_facts=venue_facts(),
+        as_of=NOW,
+    )
+    assert evaluation.status is PortfolioGrantStatus.UNAVAILABLE
+    assert evaluation.evaluated_reasons == ("PORTFOLIO_COIN_STATE_UNAVAILABLE",)
+
+
 def test_b8b_blocks_nonpositive_qcapital_candidate_without_grant():
     evaluation = evaluate_portfolio_grant(
         grant_decision_id="grant-decision-1",
@@ -212,6 +227,39 @@ def test_b8b_zero_remaining_slots_blocks_without_grant():
         "MAX_COIN_POSITIONS_REACHED",
     )
     assert evaluation.capital_grant is None
+
+
+@pytest.mark.parametrize(
+    ("other_coin", "status", "reasons"),
+    [
+        ({}, PortfolioGrantStatus.ALLOWED, ("ALLOWED",)),
+        ({"unconfirmed_released_tranches": 4}, PortfolioGrantStatus.BLOCKED, ("MAX_OPEN_POSITIONS_REACHED",)),
+        ({"unconfirmed_released_capital": "1000"}, PortfolioGrantStatus.BLOCKED, None),
+    ],
+)
+def test_unconfirmed_coin_stops_only_itself_but_keeps_what_it_released(other_coin, status, reasons):
+    def evaluate(symbol: str):
+        state = portfolio_state(extra_symbols=("ETHUSDT",))
+        coins = tuple(
+            replace(coin, health=PortfolioHealth.RECONCILING, **other_coin) if coin.symbol == symbol else coin
+            for coin in state.coins
+        )
+        return evaluate_portfolio_grant(
+            grant_decision_id="grant-decision-1",
+            capital_grant_id="grant-1",
+            approved_decision=approved_decision(),
+            portfolio_state=replace(state, coins=coins),
+            policy=policy_for(),
+            venue_facts=venue_facts(),
+            as_of=NOW,
+        )
+
+    other = evaluate("ETHUSDT")
+    assert other.status is status
+    assert reasons is None or other.evaluated_reasons == reasons
+    own = evaluate("BTCUSDT")
+    assert own.status is PortfolioGrantStatus.UNAVAILABLE
+    assert own.capital_grant is None
 
 
 def test_b8b_rejects_rejected_initial_decision_and_missing_venue_facts():

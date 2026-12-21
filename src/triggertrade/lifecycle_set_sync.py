@@ -30,6 +30,8 @@ class LifecycleSetSync:
         return self.payload[top_key]
 
 
+# Later events of a live order must not activate the monitor of the same entry again.
+PLACEMENT_EVENT_TYPE = "ORDER_ACCEPTED"
 TERMINAL_ENTRY_EVENT_TYPES = frozenset(
     {
         "FULL_FILL",
@@ -58,6 +60,8 @@ def build_lifecycle_set_sync_from_order_event(payload: dict[str, Any]) -> Lifecy
     event_type = body.get("event_type")
     if event_type in TERMINAL_ENTRY_EVENT_TYPES:
         return _terminal_sync(body)
+    if event_type != PLACEMENT_EVENT_TYPE:
+        return None
     return _placed_sync(body)
 
 

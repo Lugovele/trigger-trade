@@ -405,12 +405,18 @@ def _resolve_direction(request: SetResolutionRequest) -> _Resolution:
 
 
 def _set_ids(*, request: SetResolutionRequest, status: SetMatchStatus, direction: Direction, reason_code: str | None) -> dict[str, str]:
+    return set_identities(request.formation_epoch)
+
+
+def set_identities(formation_epoch: SetFormationEpoch) -> dict[str, str]:
+    """One OPEN epoch has exactly one result, cycle and condition identity."""
+
     basis = {
         "checkpoint": "B5B_SET_RESULT_V1",
-        "symbol": request.formation_epoch.symbol,
-        "formation_epoch": request.formation_epoch.formation_epoch,
-        "open_event_id": request.formation_epoch.open_event_id,
-        "open_payload_digest": request.formation_epoch.open_payload_digest,
+        "symbol": formation_epoch.symbol,
+        "formation_epoch": formation_epoch.formation_epoch,
+        "open_event_id": formation_epoch.open_event_id,
+        "open_payload_digest": formation_epoch.open_payload_digest,
     }
     digest = canonical_json_digest(basis)
     return {

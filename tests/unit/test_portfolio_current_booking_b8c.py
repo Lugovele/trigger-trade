@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from dataclasses import replace
 
 import pytest
 
@@ -22,6 +23,7 @@ from triggertrade.portfolio_current_booking import (
     PortfolioCurrentBookingStatus,
     evaluate_current_portfolio_booking,
 )
+from triggertrade.portfolio_state import PortfolioHealth
 from triggertrade.position_rules import evaluate_position_construction
 from tests.unit.test_capital_grants import NOW, approved_decision
 from tests.unit.test_portfolio_grants_b8b import portfolio_state
@@ -67,6 +69,65 @@ def test_b8c_current_capacity_blocks_even_when_stale_grant_snapshot_has_capacity
     assert evaluation.primary_reason == "GLOBAL_CAPITAL_EXCEEDED"
     assert evaluation.submit_authorized is None
     assert evaluation.gate_results["global_capital"]["after"] == "1000.000000000001"
+
+
+@pytest.mark.parametrize(
+    "bucket", ["reserved_committed_capital", "filled_committed_capital", "closing_retained_committed_capital"]
+)
+@pytest.mark.parametrize(
+    ("scope", "at_cap", "reason"),
+    [("global", "749.65", "GLOBAL_CAPITAL_EXCEEDED"), ("coin", "249.65", "COIN_CAPITAL_EXCEEDED")],
+)
+def test_b8c_capital_of_orders_positions_and_closes_counts_against_both_caps(bucket, scope, at_cap, reason):
+    def booked(amount: str):
+        state = portfolio_state(global_held="0", coin_held="0")
+        if scope == "global":
+            state = replace(state, global_buckets=replace(state.global_buckets, **{bucket: amount}))
+        else:
+            coins = tuple(replace(coin, buckets=replace(coin.buckets, **{bucket: amount})) for coin in state.coins)
+            state = replace(state, coins=coins)
+        return evaluate_current_portfolio_booking(
+            booking_id="booking-1",
+            authorization_id="auth-1",
+            capital_grant=_grant(),
+            construction_result=_constructed_result(),
+            portfolio_state=state,
+            policy=policy(),
+            authorized_at=NOW,
+        )
+
+    assert booked(at_cap).status is PortfolioCurrentBookingStatus.AUTHORIZED
+    blocked = booked(at_cap + "0000000001")
+    assert blocked.status is PortfolioCurrentBookingStatus.BLOCKED
+    assert blocked.primary_reason == reason
+
+
+@pytest.mark.parametrize(
+    ("symbol", "released", "reason"),
+    [
+        ("ETHUSDT", {"unconfirmed_released_capital": "749.65"}, "AUTHORIZED"),
+        ("ETHUSDT", {"unconfirmed_released_capital": "749.66"}, "GLOBAL_CAPITAL_EXCEEDED"),
+        ("ETHUSDT", {"unconfirmed_released_tranches": 4}, "GLOBAL_SLOT_LIMIT_EXCEEDED"),
+        ("BTCUSDT", {}, "PORTFOLIO_STATE_UNAVAILABLE"),
+    ],
+)
+def test_unconfirmed_coin_stops_only_its_own_booking_but_keeps_what_it_released(symbol, released, reason):
+    state = portfolio_state(extra_symbols=("ETHUSDT",))
+    coins = tuple(
+        replace(coin, health=PortfolioHealth.RECONCILING, **released) if coin.symbol == symbol else coin
+        for coin in state.coins
+    )
+    evaluation = evaluate_current_portfolio_booking(
+        booking_id="booking-1",
+        authorization_id="auth-1",
+        capital_grant=_grant(),
+        construction_result=_constructed_result(),
+        portfolio_state=replace(state, coins=coins),
+        policy=policy(),
+        authorized_at=NOW,
+    )
+    assert evaluation.primary_reason == reason
+    assert (evaluation.submit_authorized is None) is (reason != "AUTHORIZED")
 
 
 def test_b8c_unavailable_and_frontier_gates_fail_closed_without_authorization():

@@ -1,5 +1,7 @@
 # v1.2.17 code implementation conformance report V1
 
+> **WITHDRAWN.** Superseded by [methodology revision v1.2.18](../trading-methodology/revisions/v1.2.18/README.md). Kept as history.
+
 **Current status (2026-10-29): PARTIAL ATOMIC ADMISSION / PARTIAL INFRASTRUCTURE — not activated.** Sections 1–17 preserve the original partial-implementation checkpoint. Section 18 records the infrastructure continuation. Section 19 records the atomic-admission continuation. No historical replay, backtest, training, production deployment, commit or push was performed.
 
 ## 1. Executive implementation status

@@ -1,5 +1,7 @@
 # TriggerTrade methodology revision v1.2.17 — Position-owned trade decision
 
+> **WITHDRAWN.** Superseded by [methodology revision v1.2.18](../v1.2.18/README.md). Kept as history.
+
 **Status:** OWNER-APPROVED CANONICAL DOCUMENTATION; IMPLEMENTATION PENDING.
 
 **Scope:** responsibility and contract correction only.
