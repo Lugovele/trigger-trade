@@ -2,12 +2,16 @@
 
 ## Owner-approved responsibility revision
 
-**Current canonical methodology revision:** `v1.2.19`.
+**Current canonical methodology revision:** `v1.2.20`.
 
-[`revisions/v1.2.19/README.md`](revisions/v1.2.19/README.md) is binding: an
+[`revisions/v1.2.20/README.md`](revisions/v1.2.20/README.md) is binding: a
+problem of one coin stops only that coin, reads are retried, and market data
+that is late or missing at a 5-minute cutoff is awaited and deferred instead
+of cancelling. It retains
+[`revisions/v1.2.19/README.md`](revisions/v1.2.19/README.md), in which an
 Order Event stops only its own coin until that coin is confirmed, and Set is
-asked about the frozen conditions before every order is sent. It retains
-[`revisions/v1.2.18/README.md`](revisions/v1.2.18/README.md) in full. Set
+asked about the frozen conditions before every order is sent. That revision
+retains [`revisions/v1.2.18/README.md`](revisions/v1.2.18/README.md) in full. Set
 owns the LONG/SHORT side as part of the matched situation; the side is
 immutable downstream. Position Rules approves or rejects the opportunity and
 owns Entry, SL, TP, quantity and leverage. MARKET_HANDOFF v4 and

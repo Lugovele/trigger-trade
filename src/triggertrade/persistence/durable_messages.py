@@ -207,6 +207,28 @@ class DurableMessageStore:
             )
             return bool(cursor.fetchone()[0])
 
+    def undelivered_order_events(self, *, consumer: str) -> tuple[tuple[str, bool], ...]:
+        """(symbol, carries a realized result) of every ORDER_EVENT not consumed yet."""
+
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT payload_json -> 'order_event' ->> 'symbol',
+                       payload_json -> 'order_event' ->> 'lifecycle_state',
+                       payload_json -> 'order_event' -> 'financial_result'
+                FROM triggertrade_outbox_messages
+                WHERE consumer = %s AND message_type = 'ORDER_EVENT' AND status <> 'CONSUMED'
+                ORDER BY created_at, message_id
+                """,
+                (consumer,),
+            )
+            rows = cursor.fetchall()
+        # A row whose fields cannot be read is treated as the worst case: unknown coin, realized result.
+        return tuple(
+            (str(symbol or "").upper(), state == "CLOSED" or result not in (None, {}) or not symbol)
+            for symbol, state, result in rows
+        )
+
     def claim_outbox(
         self,
         *,

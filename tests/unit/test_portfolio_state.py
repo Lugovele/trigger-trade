@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from triggertrade.canonical_json import canonical_json_digest
@@ -163,3 +165,47 @@ def test_portfolio_state_rejects_invalid_numeric_and_duplicate_coin_state():
             as_of=NOW,
             coins=(CoinPortfolioState(symbol="BTCUSDT"), CoinPortfolioState(symbol="btcusdt")),
         )
+
+
+def _live_with(*coins: CoinPortfolioState) -> PortfolioState:
+    return PortfolioState(
+        portfolio_id="portfolio-main", revision=1, health=PortfolioHealth.LIVE, as_of=NOW, coins=coins
+    )
+
+
+def test_coin_stopped_by_a_problem_reserves_its_whole_allocation_until_confirmed():
+    # v1.2.20 section 2.1: the larger of its committed capital and its allocation counts.
+    coin = CoinPortfolioState(
+        symbol="SOLUSDT",
+        buckets=CommitmentBuckets(held_committed_capital="20", committed_tranches=1),
+        cooldown_until=None,
+        health=PortfolioHealth.RECONCILING,
+        problem_reason="SUBMISSION_OUTCOME_UNKNOWN",
+        problem_capital="50",
+        problem_tranches=2,
+    )
+    state = _live_with(coin, CoinPortfolioState(symbol="ETHUSDT", cooldown_until=None))
+
+    assert state.unconfirmed_released_capital == "30"
+    assert state.unconfirmed_released_tranches == 1
+    assert state.problem_coins == ("SOLUSDT",)
+    assert state.health_of("ETHUSDT") is PortfolioHealth.LIVE
+    assert PortfolioState.from_payload(state.to_payload()) == state
+
+    larger = replace(coin, buckets=CommitmentBuckets(held_committed_capital="70", committed_tranches=3))
+    assert _live_with(larger).unconfirmed_released_capital == "0"
+    assert _live_with(larger).unconfirmed_released_tranches == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"health": PortfolioHealth.LIVE, "problem_reason": "X"},
+        {"health": PortfolioHealth.RECONCILING, "problem_capital": "5"},
+        {"health": PortfolioHealth.RECONCILING, "problem_tranches": 1},
+        {"health": PortfolioHealth.RECONCILING, "problem_reason": ""},
+    ],
+)
+def test_problem_fields_are_only_valid_together_and_on_an_unconfirmed_coin(fields):
+    with pytest.raises(PortfolioStateError):
+        CoinPortfolioState(symbol="SOLUSDT", cooldown_until=None, **fields)

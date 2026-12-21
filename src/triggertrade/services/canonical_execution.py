@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 import logging
@@ -39,6 +39,10 @@ from triggertrade.persistence.postgres import PostgresConnectionFactory, Postgre
 _LOGGER = logging.getLogger(__name__)
 _READY = "READY_TO_SUBMIT"
 _IN_FLIGHT = frozenset({"SUBMITTING", "SUBMISSION_UNCERTAIN"})
+# How long a create call that was recorded as failed may still turn up at the exchange. The venue
+# rejects a request older than its receive window, so this is generous; afterwards such an order is
+# not the bot's and stops the account (v1.2.20 section 1.4).
+FAILED_ATTEMPT_WINDOW = timedelta(hours=1)
 
 
 class ExecutionIntegrityConflict(PostgresPersistenceError):
@@ -54,6 +58,8 @@ class PumpReport:
     unresolved: int = 0
     waiting: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    # Coins whose facts are incomplete in this cycle; only these coins wait (v1.2.20 section 1.2).
+    problem_symbols: set[str] = field(default_factory=set)
 
     @property
     def facts_complete(self) -> bool:
@@ -84,11 +90,16 @@ class LifecycleExecutionPump:
         *,
         clock: Callable[[], datetime],
         conformance: NativeProfileConformanceReport | None = None,
+        read_attempts: int = 3,
+        read_pause: Callable[[], None] = lambda: None,
     ) -> None:
         self._factory = factory
         self._port = port
         self._clock = clock
         self._conformance = conformance
+        # A lookup without an answer is repeated; a create or cancel call never is (v1.2.20 section 3).
+        self._read_attempts = max(1, read_attempts)
+        self._read_pause = read_pause
 
     # Supervision ----------------------------------------------------------
 
@@ -104,6 +115,7 @@ class LifecycleExecutionPump:
             except Exception as exc:  # noqa: BLE001 - one tranche must not stop supervision of the others.
                 _LOGGER.error("tranche supervision failed: %s %s", ledger.tranche_id, describe_failure(exc))
                 report.failures.append(f"{ledger.tranche_id}:{type(exc).__name__}")
+                report.problem_symbols.add(ledger.identity["symbol"].upper())
         return report
 
     def _supervise_one(self, ledger: TrancheLedger, report: PumpReport) -> None:
@@ -119,10 +131,17 @@ class LifecycleExecutionPump:
         report.observed += 1
         if observation.presence is OrderPresence.UNKNOWN:
             report.unreadable += 1
+            report.problem_symbols.add(ledger.identity["symbol"].upper())
         self._record(ledger, observation, report)
 
     def _observe(self, ledger: TrancheLedger) -> OrderObservation:
-        return self._port.observe(symbol=ledger.identity["symbol"], client_order_id=ledger.client_order_id)
+        for attempt in range(self._read_attempts):
+            if attempt:
+                self._read_pause()
+            observation = self._port.observe(symbol=ledger.identity["symbol"], client_order_id=ledger.client_order_id)
+            if observation.presence is not OrderPresence.UNKNOWN:
+                break
+        return observation
 
     def _record(self, ledger: TrancheLedger, observation: OrderObservation, report: PumpReport) -> None:
         with PostgresUnitOfWork(self._factory) as uow:
@@ -140,6 +159,7 @@ class LifecycleExecutionPump:
                     )
                 if submission.lifecycle_state in _IN_FLIGHT and not self._absence_is_final(submission, observation):
                     report.unresolved += 1
+                    report.problem_symbols.add(ledger.identity["symbol"].upper())
                     return
             step = apply_observation(stored.ledger, observation)
             if step.ledger.state == "SUBMISSION_FAILED":
@@ -160,12 +180,13 @@ class LifecycleExecutionPump:
         started = _parse(submission.last_dispatch_started_at)
         return observation.observed_at > started + self._port.receive_window + self._port.visibility_margin
 
-    def recheck_failed(self) -> int:
-        """Look up failed attempts again; called while Portfolio is not confirmed."""
+    def recheck_failed(self) -> set[str]:
+        """Look up failed attempts again; called while Portfolio is not confirmed. Returns the coins
+        whose failed attempt turned out to exist at the exchange."""
 
         with PostgresUnitOfWork(self._factory) as uow:
-            failed = LifecycleTrancheStore(uow.connection).list_failed_dispatches()
-        return sum(self._adopt_late_order(ledger) for ledger in failed)
+            failed = recent_failed_dispatches(uow.connection, now=self._clock())
+        return {ledger.identity["symbol"].upper() for ledger in failed if self._adopt_late_order(ledger)}
 
     def _adopt_late_order(self, ledger: TrancheLedger) -> bool:
         observation = self._observe(ledger)
@@ -207,6 +228,9 @@ class LifecycleExecutionPump:
             submission = self._submission(ledger)
             if submission.lifecycle_state != _READY or ledger.cancel_request is not None:
                 continue
+            if ledger.identity["symbol"].upper() in report.problem_symbols:
+                report.waiting.append(f"{ledger.tranche_id}:COIN_OUTCOME_UNKNOWN")
+                continue
             answer = permission(ledger)
             if answer.decision is EntryDecision.END:
                 self._fail_before_create(ledger, reason_code=answer.reason_code or "PERMISSION_REFUSED")
@@ -223,8 +247,6 @@ class LifecycleExecutionPump:
                 report.waiting.append(f"{ledger.tranche_id}:{refused}")
                 continue
             self._submit_one(ledger, report, refusal=refusal)
-            if report.unresolved:
-                break
         return report
 
     def _creates_allowed(self) -> bool:
@@ -315,6 +337,7 @@ class LifecycleExecutionPump:
                         error_code=result.reason_code or "AMBIGUOUS",
                     )
                 report.unresolved += 1
+                report.problem_symbols.add(ledger.identity["symbol"].upper())
             # An accepted order is recorded by the observation that proves it.
         if result.outcome is not SubmitOutcome.ACCEPTED:
             return
@@ -325,6 +348,7 @@ class LifecycleExecutionPump:
                 _LOGGER.error("accepted order of an ended submission is not visible yet: %s", ledger.tranche_id)
             # Found or not, an order that was counted as missing makes the account unknown.
             report.unresolved += 1
+            report.problem_symbols.add(ledger.identity["symbol"].upper())
 
     def _fail_before_create(self, ledger: TrancheLedger, *, reason_code: str) -> None:
         with PostgresUnitOfWork(self._factory) as uow:
@@ -424,6 +448,22 @@ def describe_failure(exc: BaseException) -> str:
 
 def _text_time(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def recent_failed_dispatches(connection: Any, *, now: datetime) -> tuple[TrancheLedger, ...]:
+    """Failed submissions that sent a create call within `FAILED_ATTEMPT_WINDOW`.
+
+    The request timestamp of the attempt decides; an attempt without one stays included.
+    """
+
+    submissions = LifecycleSubmissionStore(connection)
+    recent = []
+    for ledger in LifecycleTrancheStore(connection).list_failed_dispatches():
+        record = submissions.get_by_target_client_order_id(target_client_order_id=ledger.client_order_id)
+        started = None if record is None else record.last_dispatch_started_at
+        if started is None or now <= _parse(started) + FAILED_ATTEMPT_WINDOW:
+            recent.append(ledger)
+    return tuple(recent)
 
 
 def _parse(value: str) -> datetime:

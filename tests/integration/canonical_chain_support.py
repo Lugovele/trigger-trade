@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import os
@@ -48,6 +48,15 @@ class ScriptedSituations:
         self.btc_score: str | None = "0"
         self.btc_score_at: dict[datetime, str] = {}
         self.evaluated: list[tuple[str, datetime]] = []
+        # Cutoffs whose data is missing (v1.2.20 section 4); a refresh delivers those in `arrives`.
+        self.missing: set[datetime] = set()
+        self.arrives: set[datetime] = set()
+        self.refreshed: list[tuple[str, datetime]] = []
+
+    def refresh(self, *, symbol: str, cutoff: datetime) -> None:
+        self.refreshed.append((symbol, cutoff))
+        if cutoff in self.arrives:
+            self.missing.discard(cutoff)
 
     def evaluate(self, *, symbol: str, cutoff: datetime) -> Situation:
         self.evaluated.append((symbol, cutoff))
@@ -62,6 +71,8 @@ class ScriptedSituations:
         )
 
     def pending_observations(self, *, symbol, cutoff, condition_ids):
+        if cutoff in self.missing:
+            return None
         score = self.btc_score_at.get(cutoff, self.btc_score)
         available = score is not None
         return tuple(
@@ -133,6 +144,10 @@ class Chain:
     # The owner's current choice in the settings; None means that it cannot be read.
     enabled: frozenset[str] | None = None
     loop: CanonicalLoop | None = None
+    # System messages for the owner, as the chain wrote them.
+    messages: list[dict] = field(default_factory=list)
+    # How far the bot's clock is past the last candle: data of a cutoff is awaited for 60 seconds.
+    late: timedelta = timedelta(0)
 
     def use_rules(self, **draft_changes) -> None:
         """Start a new process with another rules version."""
@@ -287,8 +302,9 @@ def running_chain(*, symbols: tuple[str, ...] = (SYMBOL,), only_enabled: str | N
                 rules=rules,
                 set_binding=configuration_binding(),
                 venue_facts=lambda symbol: facts,
-                clock=lambda: exchange.now,
+                clock=lambda: exchange.now + chain.late,
                 enabled_coins=lambda: chain.enabled,
+                notify=lambda **message: chain.messages.append(message),
             ),
             symbols=symbols,
             enabled=frozenset(symbols),

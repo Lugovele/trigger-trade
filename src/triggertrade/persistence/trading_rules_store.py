@@ -23,8 +23,10 @@ from triggertrade.persistence.trace_store import TraceStore
 
 
 class TradingRulesStore:
-    def __init__(self, path: str | Path = "runtime/triggertrade_paper.sqlite3") -> None:
+    def __init__(self, path: str | Path = "runtime/triggertrade_paper.sqlite3", *, timeout: float = 5.0) -> None:
         self.path = Path(path)
+        # How long a read waits for a write of the interface; sqlite3's own default is 5 seconds.
+        self._timeout = timeout
         if self.path.parent != Path("."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -281,7 +283,7 @@ class TradingRulesStore:
             )
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=self._timeout)
         conn.row_factory = sqlite3.Row
         return conn
 

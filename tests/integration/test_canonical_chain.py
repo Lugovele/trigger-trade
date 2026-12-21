@@ -212,7 +212,7 @@ def test_exchange_rejects_a_create_call_of_a_process_that_was_paused(monkeypatch
 
 
 @pytest.mark.parametrize("entry_fills", [True, False])
-def test_order_that_appears_after_a_failed_submission_is_supervised_and_stops_entries(monkeypatch, entry_fills):
+def test_order_that_appears_after_a_failed_submission_is_supervised_and_stops_its_coin(monkeypatch, entry_fills):
     with running_chain() as chain:
         original = chain.exchange.observe
 
@@ -225,12 +225,12 @@ def test_order_that_appears_after_a_failed_submission_is_supervised_and_stops_en
         chain.step()
         chain.step()
         assert chain.ledgers()[0].state == "SUBMISSION_FAILED"
-        assert chain.portfolio().health is not PortfolioHealth.LIVE
+        assert chain.portfolio().health_of(SYMBOL) is not PortfolioHealth.LIVE
 
         monkeypatch.setattr(chain.exchange, "observe", original)
         chain.settle()
         assert chain.ledgers()[0].state == "MANUAL_INTERVENTION_REQUIRED"
-        assert chain.portfolio().health is not PortfolioHealth.LIVE
+        assert chain.portfolio().health_of(SYMBOL) is not PortfolioHealth.LIVE
         assert chain.last_coins()[0] == "CLOSE"
         assert chain.heartbeats.last(canonical_loop.CANONICAL_LOOP_COMPONENT).status == "DEGRADED"
 
@@ -238,13 +238,13 @@ def test_order_that_appears_after_a_failed_submission_is_supervised_and_stops_en
             chain.situations.btc_score = "-0.8"
             chain.step()
             assert chain.ledgers()[0].state == "CANCELLED_ZERO_FILL"
-            assert chain.portfolio().health is PortfolioHealth.LIVE
+            assert chain.portfolio().fully_confirmed
             return
         chain.step(low="98.9")
         chain.step(high="103")
         assert chain.ledgers()[0].state == "CLOSED"
         assert Decimal(chain.day().daily_realized_pnl) == chain.exchange.wallet_balance - 1000
-        assert chain.portfolio().health is PortfolioHealth.LIVE
+        assert chain.portfolio().fully_confirmed
         assert chain.portfolio().global_buckets.committed_tranches == 0
 
 
@@ -497,13 +497,13 @@ def test_older_event_delivered_after_the_close_takes_no_capital_back():
         chain.step(high="103")
         # The undelivered event keeps the state unconfirmed, the capital is already free.
         assert chain.portfolio().global_buckets.committed_tranches == 0
-        assert chain.portfolio().health is not PortfolioHealth.LIVE
+        assert chain.portfolio().health_of(SYMBOL) is not PortfolioHealth.LIVE
 
         chain.query("UPDATE triggertrade_outbox_messages SET available_at = now() RETURNING message_id")
         chain.settle()
         assert chain.portfolio().global_buckets.committed_tranches == 0
         assert chain.portfolio().global_buckets.filled_committed_capital == "0"
-        assert chain.portfolio().health is PortfolioHealth.LIVE
+        assert chain.portfolio().fully_confirmed
         assert chain.loop.blocked_reason is None
 
 
@@ -529,24 +529,6 @@ def test_only_the_simulator_may_create_orders_without_a_certified_profile():
         assert not simulator.create_calls
         waiting = chain.heartbeats.last(canonical_loop.CANONICAL_LOOP_COMPONENT).metadata["waiting"]
         assert waiting.endswith("CREATES_NOT_ALLOWED")
-
-
-def test_unknown_outcome_of_one_entry_stops_every_other_entry():
-    with running_chain(symbols=(SYMBOL, "ETHUSDT")) as chain:
-        chain.exchange.queue_fault(SimulatedFault.TIMEOUT_BEFORE_ACCEPT)
-        chain.match_next()
-        chain.match_next(symbol="ETHUSDT")
-        chain.step()
-        assert sum(chain.exchange.create_calls.values()) == 1
-        assert chain.portfolio().health is PortfolioHealth.STALE
-        assert chain.last_coins("ETHUSDT")[0] == "CLOSE"
-
-        chain.step()
-        # The other entry kept its hold and is sent once the account is confirmed again.
-        states = {item.identity["symbol"]: (item.state, item.reason_code) for item in chain.ledgers()}
-        assert states == {SYMBOL: ("SUBMISSION_FAILED", "ORDER_NOT_CREATED"), "ETHUSDT": ("PENDING_ENTRY", None)}
-        assert chain.portfolio().health is PortfolioHealth.LIVE
-        assert sum(chain.exchange.create_calls.values()) == 2
 
 
 def test_fill_of_one_coin_does_not_end_the_authorized_entry_of_another():
@@ -755,20 +737,28 @@ def test_permission_is_checked_again_when_the_create_call_is_claimed(monkeypatch
                     chain.enabled = frozenset()
                 else:
                     with PostgresUnitOfWork(chain.factory) as uow:
-                        chain.loop._distrust(uow.connection, reason_code="TEST")
+                        chain.loop._portfolio(uow.connection).distrust(
+                            at=chain.exchange.now.isoformat().replace("+00:00", "Z"), reason_code="TEST"
+                        )
             return original(symbol=symbol)
 
         monkeypatch.setattr(chain.exchange, "hard_facts", slow)
         chain.match_next()
         chain.step()
         waited = {item.metadata.get("waiting", "").rpartition(":")[2] for item in chain.heartbeats.records}
+        if change == "disabled":
+            # The settings are read once per cycle (v1.2.20 section 5): the change counts from the next one.
+            assert list(chain.exchange.create_calls.values()) == [1]
+            chain.settle()
+            assert chain.last_coins()[0] == "CLOSE"
+            return
         if change == "unconfirmed":
             assert "ACCOUNT_NOT_CONFIRMED" in waited
             assert chain.ledgers()[0].state == "PENDING_ENTRY"
             assert list(chain.exchange.create_calls.values()) == [1]
             return
-        assert {"cutoff": "SITUATION_CHECK_BEHIND", "disabled": "COIN_NOT_ENABLED"}[change] in waited
-        _ended_without_an_order(chain, {"cutoff": "SITUATION_INVALID", "disabled": "COIN_DISABLED"}[change])
+        assert "SITUATION_CHECK_BEHIND" in waited
+        _ended_without_an_order(chain, "SITUATION_INVALID")
 
 
 def test_negative_check_is_final_even_if_the_process_stops_right_after_it(monkeypatch):
@@ -838,25 +828,37 @@ def test_difference_that_supervision_does_not_explain_stops_every_coin():
         assert chain.last_coins("ETHUSDT")[0] == "CLOSE"
 
 
-def test_event_that_is_not_applied_yet_stops_every_coin():
+@pytest.mark.parametrize("realized", [False, True])
+def test_event_that_is_not_applied_yet_stops_its_coin_and_a_result_stops_every_coin(realized):
+    """v1.2.20 sections 1.2 and 2.3: an unapplied result may change the daily limit of every coin."""
+
     with running_chain(symbols=(SYMBOL, "ETHUSDT")) as chain:
         chain.match_next()
         chain.step()
         chain.exchange.on_candle(symbol=SYMBOL, candle=_candle(chain, low="98.9"))
+        if realized:
+            chain.loop.run_once()
+            chain.exchange.on_candle(symbol=SYMBOL, candle=_candle(chain, low="100", high="103"))
         chain.loop._pump.supervise()
         chain.query(
             "UPDATE triggertrade_outbox_messages SET available_at = now() + interval '1 hour'"
             " WHERE message_type = 'ORDER_EVENT' AND status = 'PENDING' RETURNING message_id"
         )
-        chain.match_next(symbol="ETHUSDT")
+        # The single candles moved the clock off the 5-minute grid; the next cutoff is the match.
+        later = chain.exchange.now + STEP
+        chain.situations.matches.add(("ETHUSDT", later - timedelta(minutes=later.minute % 5)))
         chain.step()
-        assert sum(chain.exchange.create_calls.values()) == 1
-        assert chain.last_coins("ETHUSDT")[0] == "CLOSE"
+        assert chain.portfolio().health is PortfolioHealth.LIVE
+        assert chain.portfolio().health_of(SYMBOL) is not PortfolioHealth.LIVE
+        if realized:
+            assert sum(chain.exchange.create_calls.values()) == 1
+            assert chain.last_coins("ETHUSDT")[0] == "CLOSE"
+        else:
+            assert sum(chain.exchange.create_calls.values()) == 2
 
         chain.query("UPDATE triggertrade_outbox_messages SET available_at = now() RETURNING message_id")
         chain.settle()
-        assert chain.portfolio().fully_confirmed
-        assert chain.last_coins("ETHUSDT")[0] == "OPEN"
+        assert chain.portfolio().health_of(SYMBOL) is PortfolioHealth.LIVE
 
 
 def test_waiting_entry_without_a_set_record_is_not_sent(monkeypatch):
@@ -937,7 +939,7 @@ def test_acceptance_that_arrives_after_the_attempt_was_ended_is_not_lost(monkeyp
         chain.match_next()
         chain.step()
         assert chain.ledgers()[0].state == "MANUAL_INTERVENTION_REQUIRED"
-        assert chain.portfolio().health is not PortfolioHealth.LIVE
+        assert chain.portfolio().health_of(SYMBOL) is not PortfolioHealth.LIVE
         assert chain.last_coins()[0] == "CLOSE"
 
 

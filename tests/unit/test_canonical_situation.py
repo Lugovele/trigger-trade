@@ -60,3 +60,42 @@ def test_reset_is_read_from_the_rule_that_the_set_version_declares(set_version, 
     assert predicate(("100",) * 10) is TriggerResult.FALSE
     assert predicate(None) is TriggerResult.UNAVAILABLE
     assert predicate((*("100",) * 9, "110")) is not TriggerResult.FALSE
+
+
+@pytest.mark.parametrize("outcome", ["unavailable", "error"])
+def test_condition_of_a_placed_order_that_cannot_be_computed_is_missing_data(monkeypatch, outcome):
+    """A gap inside the window or a short history is missing data, never a changed condition."""
+
+    from triggertrade.services import canonical_situation
+
+    def metric(**_):
+        raise ValueError("NON_CONTINUOUS_15M_RETURN_CHAIN")
+
+    class _Unavailable:
+        status = "UNAVAILABLE"
+        value = "UNAVAILABLE"
+        evidence_digest = "d" * 64
+        reason_code = "research_v1_historical_btc_return_z_unavailable:NON_CONTINUOUS_15M_RETURN_CHAIN"
+
+    monkeypatch.setattr(
+        canonical_situation,
+        "produce_research_v1_historical_metric",
+        (lambda **_: _Unavailable()) if outcome == "unavailable" else metric,
+    )
+    evaluator = SituationEvaluator(research_set=SETS["SET-R-001-V1"], trigger_rules=RULES, market=_Market(("100",) * 10))
+    assert evaluator.pending_observations(symbol="SOLUSDT", cutoff=CUTOFF, condition_ids=("c-1",)) is None
+
+
+def test_condition_of_a_placed_order_is_read_when_it_is_computed(monkeypatch):
+    from triggertrade.services import canonical_situation
+
+    class _Available:
+        status = "AVAILABLE"
+        value = "0.1"
+        evidence_digest = "e" * 64
+        reason_code = None
+
+    monkeypatch.setattr(canonical_situation, "produce_research_v1_historical_metric", lambda **_: _Available())
+    evaluator = SituationEvaluator(research_set=SETS["SET-R-001-V1"], trigger_rules=RULES, market=_Market(("100",) * 10))
+    (observation,) = evaluator.pending_observations(symbol="SOLUSDT", cutoff=CUTOFF, condition_ids=("c-1",))
+    assert (observation.status.value, observation.observed_value) == ("AVAILABLE", "0.1")

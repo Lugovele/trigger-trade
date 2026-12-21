@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 from triggertrade.canonical_json import canonical_json_digest
 from triggertrade.coins_scope import CoinScopeDelta, CoinsAction
-from triggertrade.execution.canonical_port import AccountSnapshot
+from triggertrade.execution.canonical_port import AccountSnapshot, ExecutionRole
 from triggertrade.persistence import PortfolioFinalReceiptStore
 from triggertrade.persistence.coins_scope_store import CoinsScopeStore
 from triggertrade.persistence.durable_messages import DurableMessageStore
+from triggertrade.persistence.lifecycle_tranche_store import LifecycleTrancheStore
+from triggertrade.persistence.order_spec_store import OrderSpecStore
 from triggertrade.persistence.portfolio_accounting_day_store import PortfolioAccountingDayStore
 from triggertrade.persistence.portfolio_cooldown_store import PortfolioCooldownStore
 from triggertrade.persistence.portfolio_state_store import PortfolioStateStore
@@ -33,6 +35,7 @@ from triggertrade.portfolio_commitments import (
     closing_commitment,
     entry_commitment,
     hold_commitment,
+    mark_coin_problem,
     mark_coin_unconfirmed,
     released_commitment,
 )
@@ -48,6 +51,17 @@ _CYCLE = "PORTFOLIO_OPEN_CYCLE"
 # The exchange side of such a tranche is unknown, so the whole account is.
 _UNCONFIRMED_STATES = frozenset({"SUBMISSION_UNCERTAIN", "RECONCILING", "MANUAL_INTERVENTION_REQUIRED"})
 _ZERO = Decimal("0")
+_UNEXPLAINED = "UNEXPLAINED_ACCOUNT_EXPOSURE"
+
+
+@dataclass(frozen=True)
+class AccountComparison:
+    """Result of one comparison of account facts with Portfolio's state."""
+
+    # Coins that differ from what Portfolio applied, with what it expected; remembered for the next call.
+    differences: dict[str, Any] = field(default_factory=dict)
+    # Orders or positions that no Order Event explains: (symbol, side, position, open entry).
+    unexplained: tuple[tuple[str, str, str, str], ...] = ()
 
 
 class CanonicalPortfolioError(PostgresPersistenceError):
@@ -160,6 +174,47 @@ class CanonicalPortfolio:
         )
         self._states.record(state=stale, evidence_kind=reason_code)
 
+    def stop_coin(self, *, symbol: str, at: str, reason_code: str) -> bool:
+        """Stop one coin for a problem of its own; False when the portfolio has no such coin."""
+
+        state = self.state()
+        if symbol.upper() not in {coin.symbol for coin in state.coins}:
+            return False
+        updated = self._with_problem(state, symbol=symbol, reason_code=reason_code, at=at)
+        if updated.coins == state.coins:
+            return True
+        self._states.record(
+            state=replace(
+                updated,
+                revision=state.revision + 1,
+                as_of=at,
+                reason_code=reason_code,
+                evidence_id=f"coin-stop:{state.revision}:{symbol.upper()}:{reason_code}",
+            ),
+            evidence_kind=reason_code,
+        )
+        return True
+
+    def _with_problem(self, state: PortfolioState, *, symbol: str, reason_code: str, at: str) -> PortfolioState:
+        allocation = self._allocation(symbol=symbol, at=at)
+        return mark_coin_problem(
+            state,
+            symbol=symbol,
+            reason_code=reason_code,
+            allocation_capital=_decimal_text(allocation),
+            allocation_tranches=self._coin_slots(),
+        )
+
+    def _allocation(self, *, symbol: str, at: str) -> Decimal:
+        """The coin's whole allocation of the day; zero while the day has no base, when nothing is granted."""
+
+        window = accounting_day_window(at)
+        record = self._days.get_day(portfolio_id=self._portfolio_id, accounting_day_id=window.accounting_day_id)
+        coin = next((item for item in self._rules.draft.coins if item.symbol.upper() == symbol.upper()), None)
+        if record is None or record.day.daily_portfolio_base is None or coin is None or coin.max_allocation_pct is None:
+            return _ZERO
+        return Decimal(record.day.daily_portfolio_base) * coin.max_allocation_pct
+
     def ensure_day(self, *, at: str, wallet_capital_at: Callable[[datetime], Decimal | None]) -> None:
         """Create the accounting day, or give an unproven day its boundary value."""
 
@@ -185,6 +240,29 @@ class CanonicalPortfolio:
             daily_loss_enabled=bool(draft.daily_loss_limit_enabled),
             daily_loss_limit_pct=self._loss_limit_pct(),
             proven_at=at,
+        )
+        self._refresh_problem_reserves(at=at)
+
+    def _refresh_problem_reserves(self, *, at: str) -> None:
+        """A coin stopped before the day had its base keeps a reserve of zero: give it the whole
+        allocation of the day now, so other coins never use its share (v1.2.20 section 2.1)."""
+
+        state = self.state()
+        updated = state
+        for coin in state.coins:
+            if coin.problem_reason is not None:
+                updated = self._with_problem(updated, symbol=coin.symbol, reason_code=coin.problem_reason, at=at)
+        if updated.coins == state.coins:
+            return
+        self._states.record(
+            state=replace(
+                updated,
+                revision=state.revision + 1,
+                as_of=at,
+                reason_code="PROBLEM_RESERVE_REFRESHED",
+                evidence_id=f"coin-reserve:{state.revision}",
+            ),
+            evidence_kind="PROBLEM_RESERVE_REFRESHED",
         )
 
     def _create_unproven_day(self, boundary: str) -> None:
@@ -216,61 +294,101 @@ class CanonicalPortfolio:
         snapshot: AccountSnapshot | None,
         *,
         at: str,
-        uncertain_submissions: bool,
+        uncertain_symbols: frozenset[str] | set[str],
+        bot_sides: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
         read_revision: int,
         seen: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Compare account facts with everything Portfolio has applied.
+    ) -> "AccountComparison":
+        """Compare account facts with everything Portfolio has applied (methodology v1.2.20 section 1).
 
-        `read_revision` is the state revision from before the snapshot. `seen` is the result of the
-        previous call: the coins that differed and what Portfolio expected of them. An order may fill
-        between supervision and the snapshot, so a first difference stops only its coin. If the next
-        supervision does not explain it, the account itself is unknown.
+        `read_revision` is the state revision from before the snapshot. `seen` holds the differences of
+        the previous call. A coin with a submission or tranche that is not resolved is neither compared
+        nor confirmed; only that coin waits. `bot_sides` are the (symbol, side) pairs of the bot's own
+        live orders and sent create calls: exposure on any other side is unexplained, even on a coin
+        that waits. A first difference on the side of a live order of the bot
+        stops its coin, because an order may fill between two readings. An order or position that no
+        Order Event explains stops the account until none remains.
         """
 
         state = self.state()
         if snapshot is None or not snapshot.complete:
             self.distrust(at=at, reason_code="ACCOUNT_FACTS_UNAVAILABLE")
-            return {}
-        if uncertain_submissions or state.revision != read_revision:
-            return dict(seen)
+            return AccountComparison()
+        if state.revision != read_revision:
+            return AccountComparison(differences=dict(seen))
         expected: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
-        # Coins whose newest event is later than the snapshot.
+        # Coins whose newest event is later than the snapshot, and coins that are not resolved.
         outdated: set[str] = set()
-        for tranche in self._tranches():
+        # The same, by side: only these sides of those coins are excused from "unexplained".
+        outdated_sides: set[tuple[str, str]] = set()
+        unresolved: set[str] = {symbol.upper() for symbol in uncertain_symbols}
+        tranches = self._tranches()
+        for tranche in tranches:
+            symbol = tranche.commitment.symbol
             if tranche.lifecycle_state in _UNCONFIRMED_STATES:
-                return {}
+                unresolved.add(symbol)
             if not tranche.last_revision:
                 continue
             if _instant(tranche.last_event_at) > snapshot.observed_at:
-                outdated.add(tranche.commitment.symbol)
-            key = (tranche.commitment.symbol, tranche.direction)
+                outdated.add(symbol)
+                outdated_sides.add((symbol, tranche.direction))
+            key = (symbol, tranche.direction)
             position, entry = expected.get(key, (_ZERO, _ZERO))
             expected[key] = (position + Decimal(tranche.exposure), entry + Decimal(tranche.remaining))
+        # A tranche that ended after the snapshot also makes it outdated: the account may not show the end yet.
+        waiting_coins = {coin.symbol for coin in state.coins if coin.health is not PortfolioHealth.LIVE}
+        for side, newest in self._newest_events(waiting_coins).items():
+            if newest > snapshot.observed_at:
+                outdated.add(side[0])
+                outdated_sides.add(side)
         actual = {
             (item.symbol.upper(), item.direction): (item.position_quantity, item.open_entry_quantity)
             for item in snapshot.exposures
         }
         zero = (_ZERO, _ZERO)
+        portfolio = {coin.symbol for coin in state.coins}
         different = {key for key in {*expected, *actual} if expected.get(key, zero) != actual.get(key, zero)}
-        if state.health is not PortfolioHealth.LIVE:
-            if not different and not outdated:
-                self._record_confirmation(state, snapshot, confirmed={coin.symbol for coin in state.coins})
-            return {}
-        waiting = {coin.symbol for coin in state.coins if coin.health is not PortfolioHealth.LIVE}
+        # Nothing of this bot is known on that side, or the symbol is not in the portfolio at all.
+        # Only a side is excused, never a whole coin: a coin that waits may still show a foreign side.
+        bot = {(symbol.upper(), side) for symbol, side in bot_sides}
+        bot |= {(tranche.commitment.symbol, tranche.direction) for tranche in tranches if tranche.last_revision}
+        unexplained = {
+            key
+            for key in different
+            if key[0] not in portfolio or (key not in expected and key not in bot | outdated_sides)
+        }
+        compared = {key for key in different - unexplained if key[0] not in unresolved | outdated}
         differences = {
             symbol: sorted((key[1], *map(str, value)) for key, value in expected.items() if key[0] == symbol)
-            for symbol in {key[0] for key in different} - outdated
+            for symbol in {key[0] for key in compared}
         }
-        # Nothing of this bot is known on that side of a coin that had no new event.
-        foreign = any(key not in expected and key[0] not in waiting for key in different)
-        if foreign or any(seen.get(symbol) == value for symbol, value in differences.items()):
-            self.distrust(at=_text_time(snapshot.observed_at), reason_code="UNEXPLAINED_ACCOUNT_EXPOSURE")
-            return {}
-        confirmed, stopped = waiting - outdated - set(differences), set(differences) - waiting
-        if confirmed or stopped:
-            self._record_confirmation(state, snapshot, confirmed=confirmed, stopped=stopped)
-        return differences
+        repeated = {symbol for symbol, value in differences.items() if seen.get(symbol) == value}
+        unexplained |= {key for key in compared if key[0] in repeated}
+        if unexplained:
+            if state.health is PortfolioHealth.LIVE or state.reason_code != _UNEXPLAINED:
+                self._stop_account(state, at=_text_time(snapshot.observed_at), reason_code=_UNEXPLAINED)
+            return AccountComparison(
+                unexplained=tuple(
+                    sorted(
+                        (key[0], key[1], str(actual.get(key, zero)[0]), str(actual.get(key, zero)[1]))
+                        for key in unexplained
+                    )
+                )
+            )
+        waiting = {coin.symbol for coin in state.coins if coin.health is not PortfolioHealth.LIVE}
+        if state.health is not PortfolioHealth.LIVE:
+            waiting = set(portfolio)
+        confirmed = waiting - outdated - unresolved - set(differences)
+        stopped = set(differences)
+        if state.health is not PortfolioHealth.LIVE or confirmed or stopped:
+            self._record_confirmation(state, snapshot, confirmed=confirmed, stopped=stopped, at=at)
+        return AccountComparison(differences=differences)
+
+    def _stop_account(self, state: PortfolioState, *, at: str, reason_code: str) -> None:
+        stale = mark_stale(
+            state=state, as_of=at, evidence_id=f"stale:{state.revision}:{reason_code}", reason_code=reason_code
+        )
+        self._states.record(state=stale, evidence_kind=reason_code)
 
     def _record_confirmation(
         self,
@@ -279,7 +397,10 @@ class CanonicalPortfolio:
         *,
         confirmed: set[str],
         stopped: set[str] | frozenset[str] = frozenset(),
+        at: str,
     ) -> None:
+        """The account is known again; each coin is confirmed or stopped on its own."""
+
         live = mark_live(
             state=state,
             as_of=_text_time(snapshot.observed_at),
@@ -289,10 +410,14 @@ class CanonicalPortfolio:
         for coin in live.coins:
             if coin.symbol in confirmed:
                 coin = _confirmed(coin)
-            elif coin.symbol in stopped:
+            elif coin.health is PortfolioHealth.LIVE and state.health is not PortfolioHealth.LIVE:
+                # Not confirmed by this first reading after an account stop.
                 coin = replace(coin, health=PortfolioHealth.RECONCILING)
             coins.append(coin)
-        self._states.record(state=replace(live, coins=tuple(coins)), evidence_kind="ACCOUNT_SNAPSHOT")
+        live = replace(live, coins=tuple(coins))
+        for symbol in stopped:
+            live = self._with_problem(live, symbol=symbol, reason_code="ACCOUNT_DIFFERENCE", at=at)
+        self._states.record(state=live, evidence_kind="ACCOUNT_SNAPSHOT")
 
     # Policies -------------------------------------------------------------
 
@@ -310,9 +435,74 @@ class CanonicalPortfolio:
             evaluated_at=at,
         )
 
+    def entry_loss_gate(self, *, at: str) -> DailyLossGateResult | None:
+        """The daily loss gate for new exposure (methodology v1.2.20 sections 2.2 and 2.3).
+
+        Besides the posted results it assumes that every open tranche of a coin stopped by a problem
+        closes at its stop loss, and it refuses while an Order Event with a realized result waits.
+        This only refuses new exposure: it never posts a result and never sets the latch.
+        """
+
+        posted = self.daily_loss(at=at)
+        if posted is None or posted.blocked:
+            return posted
+        # Section 2.3 holds whether or not the daily limit is enabled.
+        events = DurableMessageStore(self._connection).undelivered_order_events(consumer=_OWNER)
+        if any(realized for _, realized in events):
+            return replace(posted, status=PortfolioGateStatus.UNAVAILABLE, blocked=True, reason_code="ORDER_EVENTS_NOT_APPLIED", latched=False)
+        if not self._rules.draft.daily_loss_limit_enabled:
+            return posted
+        assumed = self._assumed_loss()
+        if assumed is None:
+            return replace(posted, status=PortfolioGateStatus.UNAVAILABLE, blocked=True, reason_code="WORST_CASE_UNAVAILABLE", latched=False)
+        if assumed == _ZERO:
+            return posted
+        window = accounting_day_window(at)
+        day = self._days.get_day(portfolio_id=self._portfolio_id, accounting_day_id=window.accounting_day_id).day
+        realized = Decimal(day.daily_realized_pnl) - assumed
+        worst = evaluate_daily_loss_gate(
+            replace(day, daily_realized_pnl=_decimal_text(realized)),
+            enabled=True,
+            daily_loss_limit_pct=self._loss_limit_pct(),
+            evaluated_at=at,
+        )
+        if not worst.blocked:
+            return posted
+        return replace(worst, reason_code="DAILY_LOSS_WORST_CASE", latched=False)
+
+    def _assumed_loss(self) -> Decimal | None:
+        """Loss to the stop loss of every open tranche of a coin stopped by a problem, with taker fees.
+
+        The whole approved quantity counts, because a live remainder may still fill. A filled part
+        uses its actual entry price. None when an order specification is missing.
+        """
+
+        problem = set(self.state().problem_coins)
+        if not problem:
+            return _ZERO
+        fee_rate = Decimal(str(self._rules.draft.taker_fee_rate))
+        specs = OrderSpecStore(self._connection)
+        total = _ZERO
+        for ledger in LifecycleTrancheStore(self._connection).list_open():
+            if ledger.identity["symbol"].upper() not in problem:
+                continue
+            record = specs.get_by_order_spec_id(order_spec_id=ledger.identity["order_spec_id"])
+            if record is None:
+                return None
+            spec = record.payload["order_spec"]
+            price, stop = Decimal(spec["entry"]["price"]), Decimal(spec["stop_loss"]["price"])
+            entries = [item for item in ledger.executions if item.role is ExecutionRole.ENTRY]
+            filled = sum((item.quantity for item in entries), _ZERO)
+            unfilled = max(ledger.quantity - filled, _ZERO)
+            loss = sum((item.quantity * abs(item.price - stop) + item.fee for item in entries), _ZERO)
+            loss += unfilled * abs(price - stop) + unfilled * price * fee_rate
+            loss += ledger.quantity * stop * fee_rate
+            total += loss
+        return total
+
     def grant_policy(self, *, symbol: str, at: str) -> PortfolioGrantPolicy | None:
         caps = self._caps(symbol=symbol, at=at)
-        loss = self.daily_loss(at=at)
+        loss = self.entry_loss_gate(at=at)
         if caps is None or loss is None:
             return None
         draft = self._rules.draft
@@ -332,7 +522,7 @@ class CanonicalPortfolio:
 
     def booking_policy(self, *, symbol: str, at: str) -> PortfolioCurrentBookingPolicy | None:
         caps = self._caps(symbol=symbol, at=at)
-        loss = self.daily_loss(at=at)
+        loss = self.entry_loss_gate(at=at)
         if caps is None or loss is None:
             return None
         cooldown = self._cooldowns.gate_for_symbol(symbol=symbol, as_of=at)
@@ -446,9 +636,12 @@ class CanonicalPortfolio:
             reason_code=body["event_type"],
         )
         state = mark_coin_unconfirmed(state, before=current.commitment, after=after)
-        unknown = released or body["lifecycle_state"] in _UNCONFIRMED_STATES
-        if unknown and state.health is PortfolioHealth.LIVE:
-            state = replace(state, health=PortfolioHealth.RECONCILING)
+        # An event for released capital, or a tranche that needs reconciliation, is a problem of
+        # this coin only (v1.2.20 section 1.2).
+        if released:
+            state = self._with_problem(state, symbol=body["symbol"], reason_code="EVENT_AFTER_RELEASE", at=body["occurred_at"])
+        elif body["lifecycle_state"] in _UNCONFIRMED_STATES:
+            state = self._with_problem(state, symbol=body["symbol"], reason_code=body["lifecycle_state"], at=body["occurred_at"])
         self._states.record(state=state, evidence_kind="ORDER_EVENT")
         if body["lifecycle_state"] == "CLOSED":
             self._post_final(payload, delivered_at=delivered_at)
@@ -498,6 +691,34 @@ class CanonicalPortfolio:
         records = (self._owner.get(owner=_OWNER, state_type=_TRANCHE, state_id=item) for item in ids)
         return tuple(_Tranche.from_payload(record.payload) for record in records if record is not None)
 
+    def _newest_events(self, symbols: set[str]) -> dict[tuple[str, str], datetime]:
+        """Time of the newest event applied to any tranche of these coins by side, ended ones included."""
+
+        if not symbols:
+            return {}
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT payload_json #>> '{portfolio_tranche,commitment,symbol}',
+                       payload_json #>> '{portfolio_tranche,direction}',
+                       payload_json #>> '{portfolio_tranche,last_event_at}'
+                FROM triggertrade_owner_state_records
+                WHERE owner = %s AND state_type = %s
+                  AND upper(payload_json #>> '{portfolio_tranche,commitment,symbol}') = ANY(%s)
+                  AND COALESCE((payload_json #>> '{portfolio_tranche,last_revision}')::int, 0) > 0
+                """,
+                (_OWNER, _TRANCHE, sorted(symbols)),
+            )
+            rows = cursor.fetchall()
+        newest: dict[tuple[str, str], datetime] = {}
+        for symbol, side, at in rows:
+            if at is None or side is None:
+                continue
+            key, instant = (str(symbol).upper(), str(side)), _instant(str(at))
+            if key not in newest or instant > newest[key]:
+                newest[key] = instant
+        return newest
+
     # Coins ----------------------------------------------------------------
 
     def cycle_started(self, *, symbol: str, scope_revision: int, decision_cycle_id: str) -> None:
@@ -535,10 +756,10 @@ class CanonicalPortfolio:
         """Send OPEN or CLOSE where the status changed or a finished cycle needs a new OPEN."""
 
         state = self.state()
-        # An event that is not applied yet may stop the account or reach the loss limit.
-        events_wait = DurableMessageStore(self._connection).has_undelivered(
-            consumer="Portfolio", message_type="ORDER_EVENT"
-        )
+        # An unapplied result may reach the loss limit for every coin; any other event concerns its coin.
+        events = DurableMessageStore(self._connection).undelivered_order_events(consumer=_OWNER)
+        realized_waits = any(realized for _, realized in events)
+        waiting_coins = {symbol for symbol, _ in events}
         published = []
         # A coin that is no longer enabled stays in the state and still needs its CLOSE.
         for symbol in dict.fromkeys((*self.symbols(), *(coin.symbol for coin in state.coins))):
@@ -547,7 +768,7 @@ class CanonicalPortfolio:
             wanted = CoinsAction.OPEN if self._may_open(state, symbol=symbol, at=at) else CoinsAction.CLOSE
             if wanted is CoinsAction.CLOSE and not is_open:
                 continue
-            if wanted is CoinsAction.OPEN and events_wait:
+            if wanted is CoinsAction.OPEN and (realized_waits or symbol in waiting_coins):
                 continue
             if wanted is CoinsAction.OPEN and is_open and not self._cycle_is_done(symbol, latest.scope_revision):
                 continue
@@ -594,6 +815,9 @@ def _confirmed(coin: CoinPortfolioState) -> CoinPortfolioState:
         health=PortfolioHealth.LIVE,
         unconfirmed_released_capital="0",
         unconfirmed_released_tranches=0,
+        problem_reason=None,
+        problem_capital="0",
+        problem_tranches=0,
     )
 
 

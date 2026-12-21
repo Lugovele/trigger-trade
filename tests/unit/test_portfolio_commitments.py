@@ -68,3 +68,30 @@ def test_what_several_events_release_adds_up_until_the_coin_is_confirmed():
     assert (state.unconfirmed_released_capital, state.unconfirmed_released_tranches) == ("200", 2)
     assert state.health_of("SOLUSDT") is PortfolioHealth.RECONCILING
     assert state.health_of("ETHUSDT") is PortfolioHealth.LIVE
+
+
+def test_coin_problem_keeps_the_first_reason_and_the_largest_reserve():
+    from triggertrade.portfolio_commitments import mark_coin_problem
+    from triggertrade.portfolio_state import CoinPortfolioState, PortfolioHealth, PortfolioState
+
+    state = PortfolioState(
+        portfolio_id="portfolio-main",
+        revision=1,
+        health=PortfolioHealth.LIVE,
+        as_of="2026-09-15T00:00:00Z",
+        coins=(
+            CoinPortfolioState(symbol="SOLUSDT", cooldown_until=None),
+            CoinPortfolioState(symbol="ETHUSDT", cooldown_until=None),
+        ),
+    )
+    first = mark_coin_problem(
+        state, symbol="solusdt", reason_code="ORDER_FACTS_UNAVAILABLE", allocation_capital="50", allocation_tranches=2
+    )
+    second = mark_coin_problem(
+        first, symbol="SOLUSDT", reason_code="LATE_ORDER_FOUND", allocation_capital="40", allocation_tranches=3
+    )
+    sol, eth = second.coins
+    assert (sol.health, sol.problem_reason, sol.problem_capital, sol.problem_tranches) == (
+        PortfolioHealth.RECONCILING, "ORDER_FACTS_UNAVAILABLE", "50", 3
+    )
+    assert eth.health is PortfolioHealth.LIVE and eth.problem_reason is None

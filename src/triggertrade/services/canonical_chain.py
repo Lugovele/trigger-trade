@@ -7,7 +7,7 @@ message is written by the owner stores in that same transaction.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -38,6 +38,7 @@ from triggertrade.set_engine.cancellation import (
     F013PendingEntryMonitor,
     F013PendingValidity,
     F013PredicateObservation,
+    F013PredicateStatus,
     F013TerminalBinding,
 )
 from triggertrade.set_engine.handler import SetDurableHandler, set_identities
@@ -56,6 +57,11 @@ class CanonicalChainConflict(PostgresPersistenceError):
 _CUTOFF = timedelta(minutes=5)
 _ENTRY_CHECK = "SET_ENTRY_CHECK"
 _ENTRY_CHECK_RESULT = "SET_ENTRY_CHECK_RESULT"
+_ENTRY_CHECK_DEFERRAL = "SET_ENTRY_CHECK_DEFERRAL"
+# Two deferred cutoffs in a row end an entry that was not sent (v1.2.20 section 4.1.4).
+_MAX_DEFERRED = 2
+# An open cutoff of a placed order is given up after this long, without any cancel (section 4.2.2).
+_OPEN_CUTOFF_LIMIT = timedelta(days=1)
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,8 @@ class EntryCheck:
     # The oldest cutoff that still has to be evaluated; None when the answer is final for now.
     next_cutoff: datetime | None = None
     condition_ids: tuple[str, ...] = ()
+    # Cutoffs in a row whose data was missing (v1.2.20 section 4.1); nothing is sent while above zero.
+    deferred: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +87,9 @@ class ChainConfiguration:
     # Coins the owner allows right now; None when the settings cannot be read. Everything else in
     # `rules` stays fixed while the process runs, so a started cycle keeps its limits.
     enabled_coins: Callable[[], frozenset[str] | None]
+    # Writes one system message for the owner (keyword arguments dedupe_key, title, body). It is
+    # called after the stop it reports is committed; a failure is logged and retried by the loop.
+    notify: Callable[..., None] = field(default=lambda **_: None)
 
     def __post_init__(self) -> None:
         # Set decides the direction, so a rules version that forbids one side cannot be honoured here.
@@ -387,14 +398,80 @@ class CanonicalChain:
         try:
             body = record.payload["set_entry_check"]
             validity, cutoff = F013PendingValidity(body["validity"]), _parse(body["next_cutoff"])
-            readable = body["state_version"] == 1
+            deferred = int(body.get("deferred", 0))
+            readable = body["state_version"] == 1 and deferred >= 0
         except (AttributeError, KeyError, TypeError, ValueError):
             readable = False
         if not readable:
             return EntryCheck(F013PendingValidity.UNAVAILABLE)
         if validity is not F013PendingValidity.VALID or cutoff > latest:
-            return EntryCheck(validity)
-        return EntryCheck(validity, next_cutoff=cutoff, condition_ids=self._condition_ids(ledger.identity["set_result_id"]))
+            return EntryCheck(validity, deferred=deferred if validity is F013PendingValidity.VALID else 0)
+        return EntryCheck(
+            validity,
+            next_cutoff=cutoff,
+            condition_ids=self._condition_ids(ledger.identity["set_result_id"]),
+            deferred=deferred,
+        )
+
+    def defer_entry_check(self, ledger: TrancheLedger, *, cutoff: datetime) -> bool:
+        """The data of this cutoff stayed missing: go on with the next one (v1.2.20 section 4.1).
+
+        The second deferral in a row is evaluated with the data marked unavailable, so it ends the
+        entry on the same path as any other unavailable check. False when another process already
+        handled this cutoff, or the entry is no longer waiting.
+        """
+
+        stored = LifecycleTrancheStore(self._connection).get(tranche_id=ledger.tranche_id, for_update=True)
+        record = self._entry_check(ledger)
+        if (
+            stored is None
+            or stored.ledger.state != "READY_TO_SUBMIT"
+            or record is None
+            or record.payload["set_entry_check"]["validity"] != F013PendingValidity.VALID.value
+            or _parse(record.payload["set_entry_check"]["next_cutoff"]) != cutoff
+        ):
+            return False
+        deferred = int(record.payload["set_entry_check"].get("deferred", 0)) + 1
+        if deferred >= _MAX_DEFERRED:
+            condition_ids = self._condition_ids(ledger.identity["set_result_id"])
+            missing = tuple(
+                F013PredicateObservation(
+                    condition_id=item,
+                    status=F013PredicateStatus.UNAVAILABLE,
+                    observed_value=None,
+                    evidence_digest=None,
+                    evidence_effective_at=None,
+                )
+                for item in condition_ids
+            )
+            return self.record_entry_check(ledger, cutoff=cutoff, observations=missing)
+        identity = ledger.identity
+        store = OwnerStateStore(self._connection)
+        store.put_if_absent(
+            owner="SET",
+            state_type=_ENTRY_CHECK_DEFERRAL,
+            state_id=f"{identity['decision_cycle_id']}:{_text_time(cutoff)}",
+            payload={
+                "set_entry_check_deferral": {
+                    "state_version": 1,
+                    "decision_cycle_id": identity["decision_cycle_id"],
+                    "tranche_id": ledger.tranche_id,
+                    "cutoff": _text_time(cutoff),
+                    "reason_code": "MARKET_DATA_MISSING",
+                    "deferred_in_a_row": deferred,
+                }
+            },
+        )
+        store.compare_and_set(
+            owner="SET",
+            state_type=_ENTRY_CHECK,
+            state_id=identity["decision_cycle_id"],
+            expected_revision=record.revision,
+            payload=_entry_check_payload(
+                cutoff + _CUTOFF, validity=F013PendingValidity.VALID, reason_code=None, deferred=deferred
+            ),
+        )
+        return True
 
     def record_entry_check(
         self, ledger: TrancheLedger, *, cutoff: datetime, observations: tuple[F013PredicateObservation, ...]
@@ -526,33 +603,84 @@ class CanonicalChain:
             self._record_pending_check(placement.tranche_id, cutoff=cutoff, invalid=invalid)
         return result.pending_validity.value
 
-    def _record_pending_check(self, tranche_id: str, *, cutoff: datetime, invalid: bool) -> None:
+    def _record_pending_check(
+        self, tranche_id: str, *, cutoff: datetime, invalid: bool, open_cutoffs: tuple[str, ...] | None = None
+    ) -> None:
         store, record = OwnerStateStore(self._connection), self._pending_check(tranche_id)
         key = {"owner": "SET", "state_type": "SET_PENDING_CHECK", "state_id": tranche_id}
-        payload = {
-            "set_pending_check": {
-                "state_version": 1,
-                "checked_through": _text_time(cutoff),
-                "invalid": invalid,
-            }
-        }
+        known = () if record is None else tuple(record.payload["set_pending_check"].get("open_cutoffs", ()))
+        body = {"state_version": 1, "checked_through": _text_time(cutoff), "invalid": invalid}
+        kept = known if open_cutoffs is None else open_cutoffs
+        if kept:
+            # Cutoffs whose data was missing; checked when it arrives (v1.2.20 section 4.2).
+            body["open_cutoffs"] = list(kept)
+        payload = {"set_pending_check": body}
         if record is None:
             store.put_if_absent(**key, payload=payload)
-        elif invalid or cutoff > _parse(record.payload["set_pending_check"]["checked_through"]):
+            return
+        current = record.payload["set_pending_check"]
+        if invalid or cutoff > _parse(current["checked_through"]) or kept != known:
+            if not invalid and cutoff < _parse(current["checked_through"]):
+                body["checked_through"] = current["checked_through"]
             store.compare_and_set(**key, expected_revision=record.revision, payload=payload)
+
+    def open_pending_cutoffs(self, *, placed: dict[str, Any]) -> tuple[datetime, ...]:
+        record = self._pending_check(F013OrderPlacedBinding.from_payload(placed).tranche_id)
+        if record is None or record.payload["set_pending_check"]["invalid"]:
+            # After an INVALID check nothing is left to check.
+            return ()
+        return tuple(_parse(item) for item in record.payload["set_pending_check"].get("open_cutoffs", ()))
+
+    def defer_pending_cutoff(self, *, placed: dict[str, Any], cutoff: datetime, latest: datetime) -> bool:
+        """The data of this cutoff stayed missing: move on and keep it open (v1.2.20 section 4.2).
+
+        Missing data never cancels a placed order. True when the cutoff before it is open too, so
+        that the monitor has checked nothing for two cutoffs in a row.
+        """
+
+        placement = F013OrderPlacedBinding.from_payload(placed)
+        open_cutoffs = {item for item in self.open_pending_cutoffs(placed=placed)}
+        open_cutoffs.add(cutoff)
+        dropped = {item for item in open_cutoffs if item < latest - _OPEN_CUTOFF_LIMIT}
+        for item in sorted(dropped):
+            _LOGGER.warning("pending check gave up a cutoff without data: %s %s", placement.tranche_id, _text_time(item))
+        open_cutoffs -= dropped
+        self._record_pending_check(
+            placement.tranche_id,
+            cutoff=cutoff,
+            invalid=False,
+            open_cutoffs=tuple(_text_time(item) for item in sorted(open_cutoffs)),
+        )
+        return cutoff - _CUTOFF in open_cutoffs
+
+    def close_pending_cutoff(self, *, placed: dict[str, Any], cutoff: datetime) -> None:
+        placement = F013OrderPlacedBinding.from_payload(placed)
+        record = self._pending_check(placement.tranche_id)
+        if record is None:
+            return
+        body = record.payload["set_pending_check"]
+        remaining = tuple(item for item in body.get("open_cutoffs", ()) if _parse(item) != cutoff)
+        self._record_pending_check(
+            placement.tranche_id,
+            cutoff=_parse(body["checked_through"]),
+            invalid=bool(body["invalid"]),
+            open_cutoffs=remaining,
+        )
 
 
 def _entry_check_payload(
-    next_cutoff: datetime, *, validity: F013PendingValidity, reason_code: str | None
+    next_cutoff: datetime, *, validity: F013PendingValidity, reason_code: str | None, deferred: int = 0
 ) -> dict[str, Any]:
-    return {
-        "set_entry_check": {
-            "state_version": 1,
-            "next_cutoff": _text_time(next_cutoff),
-            "validity": validity.value,
-            "reason_code": reason_code,
-        }
+    body = {
+        "state_version": 1,
+        "next_cutoff": _text_time(next_cutoff),
+        "validity": validity.value,
+        "reason_code": reason_code,
     }
+    if deferred:
+        # A checked cutoff resets the count; a record without the field has none.
+        body["deferred"] = deferred
+    return {"set_entry_check": body}
 
 
 def _id(prefix: str, decision_cycle_id: str) -> str:

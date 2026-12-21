@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import logging
 import re
 from typing import Any, Protocol
@@ -31,6 +31,7 @@ from triggertrade.trigger_sets.contracts import RuleDefinition
 
 
 _LOGGER = logging.getLogger(__name__)
+_MINUTE = timedelta(minutes=1)
 _PENDING_METRIC = "BTC_CONTEXT_SCORE"
 
 
@@ -177,41 +178,74 @@ class SituationEvaluator:
         )
         return replace(situation, request=request)
 
+    def refresh(self, *, symbol: str, cutoff: datetime) -> None:
+        """Ask the market source again for the data of exactly this cutoff, when it can do that."""
+
+        refresh = getattr(self._market, "refresh", None)
+        if refresh is None:
+            return
+        try:
+            refresh(symbol=symbol, cutoff=cutoff)
+        except Exception as exc:  # noqa: BLE001 - a failed request leaves the data missing.
+            _LOGGER.warning("market data request failed for %s at %s: %s", symbol, cutoff, describe_failure(exc))
+
     def pending_observations(
         self, *, symbol: str, cutoff: datetime, condition_ids: Sequence[str]
-    ) -> tuple[F013PredicateObservation, ...]:
-        """Current value of the frozen condition of a pending entry; missing facts stay UNAVAILABLE."""
+    ) -> tuple[F013PredicateObservation, ...] | None:
+        """Value of the frozen condition of a pending entry at this cutoff.
 
-        value = None
+        None whenever the value cannot be computed from complete data of this cutoff: the data is
+        late, a candle inside the window is missing, the history is too short, or the computation
+        fails (v1.2.20 section 4). Missing data never stands for a changed condition, so it never
+        cancels a placed order; a newer value is never used in its place.
+        """
+
         try:
             inputs = self._market.inputs(symbol=symbol, cutoff=cutoff)
-            if inputs is not None:
-                value = produce_research_v1_historical_metric(
-                    metric_ref=_PENDING_METRIC,
-                    rule=self._rules[0],
-                    candles=inputs.candles,
-                    symbol=symbol,
-                    observed_at=cutoff,
-                    instrument_metadata=inputs.instrument,
-                    companion_candles=inputs.companion_candles,
-                    companion_instrument_metadata=inputs.companion_instruments,
-                    raw_trades_pages=inputs.raw_trades_pages,
-                )
-        except Exception as exc:  # noqa: BLE001 - the monitor must record any failure as missing facts.
-            _LOGGER.warning(
-                "pending condition is unavailable for %s at %s: %s", symbol, cutoff, describe_failure(exc)
+            if inputs is None or not _reaches(inputs, cutoff):
+                return None
+            value = produce_research_v1_historical_metric(
+                metric_ref=_PENDING_METRIC,
+                rule=self._rules[0],
+                candles=inputs.candles,
+                symbol=symbol,
+                observed_at=cutoff,
+                instrument_metadata=inputs.instrument,
+                companion_candles=inputs.companion_candles,
+                companion_instrument_metadata=inputs.companion_instruments,
+                raw_trades_pages=inputs.raw_trades_pages,
             )
-        available = value is not None and value.status == "AVAILABLE"
+        except Exception as exc:  # noqa: BLE001 - any failure leaves the value missing.
+            _LOGGER.warning(
+                "pending condition is not computed for %s at %s: %s", symbol, cutoff, describe_failure(exc)
+            )
+            return None
+        if value is None or value.status != "AVAILABLE":
+            _LOGGER.warning(
+                "pending condition is not computed for %s at %s: %s",
+                symbol,
+                cutoff,
+                getattr(value, "reason_code", None),
+            )
+            return None
         return tuple(
             F013PredicateObservation(
                 condition_id=condition_id,
-                status=F013PredicateStatus.AVAILABLE if available else F013PredicateStatus.UNAVAILABLE,
-                observed_value=value.value if available else None,
-                evidence_digest=value.evidence_digest if available else None,
-                evidence_effective_at=_time(cutoff) if available else None,
+                status=F013PredicateStatus.AVAILABLE,
+                observed_value=value.value,
+                evidence_digest=value.evidence_digest,
+                evidence_effective_at=_time(cutoff),
             )
             for condition_id in condition_ids
         )
+
+
+def _reaches(inputs: MarketInputs, cutoff: datetime) -> bool:
+    """The last completed 1m candle of the coin and of every companion is the one ending at the cutoff."""
+
+    series = (inputs.candles, *inputs.companion_candles.values())
+    # Exactly that candle: a newer one would be facts after the cutoff (P16).
+    return all(candles and candles[-1].open_time + _MINUTE == cutoff for candles in series)
 
 
 _COMMON_ROLES = frozenset({"SET_FORMATION_PREDICATE", "SET_RESET_PREDICATE"})

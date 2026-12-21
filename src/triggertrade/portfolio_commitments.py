@@ -167,6 +167,32 @@ def mark_coin_unconfirmed(
     return replace(state, coins=tuple(coins))
 
 
+def mark_coin_problem(
+    state: PortfolioState, *, symbol: str, reason_code: str, allocation_capital: str, allocation_tranches: int
+) -> PortfolioState:
+    """Stop one coin for a problem of its own (methodology v1.2.20 sections 1.2 and 2.1).
+
+    Until it is confirmed the coin counts against the global limits with at least its whole
+    allocation, so exposure that is still uncertain never lets other coins pass the shared limits.
+    Released capacity it already carries stays counted.
+    """
+
+    coins = []
+    for coin in state.coins:
+        if coin.symbol == symbol.upper():
+            coin = replace(
+                coin,
+                health=PortfolioHealth.RECONCILING,
+                problem_reason=coin.problem_reason or reason_code,
+                problem_capital=canonical_decimal_text(
+                    max(parse_decimal_text(coin.problem_capital), parse_decimal_text(allocation_capital))
+                ),
+                problem_tranches=max(coin.problem_tranches, allocation_tranches),
+            )
+        coins.append(coin)
+    return replace(state, coins=tuple(coins))
+
+
 def _shift(buckets: CommitmentBuckets, before: TrancheCommitment | None, after: TrancheCommitment) -> CommitmentBuckets:
     def moved(current: str, name: str) -> str:
         previous = Fraction(0) if before is None else parse_decimal_text(getattr(before, name))

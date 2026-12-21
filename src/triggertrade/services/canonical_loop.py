@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import logging
 import threading
@@ -28,6 +28,7 @@ from triggertrade.services.canonical_execution import (
     LifecycleExecutionPump,
     PumpReport,
     describe_failure,
+    recent_failed_dispatches,
 )
 from triggertrade.services.canonical_portfolio import CanonicalPortfolio
 from triggertrade.services.canonical_situation import SituationEvaluator
@@ -43,6 +44,15 @@ _LOGGER = logging.getLogger(__name__)
 CANONICAL_LOOP_COMPONENT = "canonical_chain_loop"
 CUTOFF = timedelta(minutes=5)
 _MAX_TRANSIENT_FAILURES = 3
+# Missing data of a cutoff is requested again this often and awaited this long (v1.2.20 section 4).
+_DATA_REQUESTS = 3
+_DATA_WAIT = timedelta(seconds=60)
+# An open cutoff of a placed order is given up after this long, without any cancel.
+_OPEN_CUTOFF_LIMIT = timedelta(days=1)
+# Open cutoffs of one placed order read per cycle; one of them may be requested again.
+_OPEN_CUTOFF_READS = 3
+# Answer of `_observations` while the data of a cutoff may still arrive.
+_LATE = object()
 _CHAIN_CONSUMERS = ("Portfolio", "Set", "Position", "Lifecycle", "Order Lifecycle")
 # Delivered even when the rest of the chain is stopped: they only end pending entries.
 _SAFETY_MESSAGES = (("Set", "ORDER_PLACED"), ("Order Lifecycle", "ORDER_CANCEL_SIGNAL"))
@@ -81,8 +91,15 @@ class CanonicalLoop:
         heartbeats: RuntimeHeartbeatStore,
         conformance: NativeProfileConformanceReport | None = None,
         worker_id: str | None = None,
+        read_attempts: int = 3,
+        read_pause: Callable[[], None] = lambda: None,
     ) -> None:
         self._factory = factory
+        # The owner's choice of coins is read once per cycle, outside every transaction, and the
+        # same answer serves every check of that cycle (v1.2.20 section 5).
+        self._read_enabled_coins = configuration.enabled_coins
+        self._enabled_coins: frozenset[str] | None = None
+        configuration = replace(configuration, enabled_coins=lambda: self._enabled_coins)
         self._config = configuration
         self._situations = situations
         self._symbols = tuple(symbols)
@@ -93,7 +110,11 @@ class CanonicalLoop:
             port,
             clock=configuration.clock,
             conformance=conformance,
+            read_attempts=read_attempts,
+            read_pause=read_pause,
         )
+        self._read_attempts = max(1, read_attempts)
+        self._read_pause = read_pause
         self._client = PostgresMessageClient(factory, canonical_chain=canonical_chain_factory(configuration))
         self._worker = TargetTradingWorker(
             runtime_store=heartbeats,
@@ -109,6 +130,14 @@ class CanonicalLoop:
         self._checked_ahead: dict[str, datetime] = {}
         # Unexplained differences of the previous account comparison. A restart needs none of them.
         self._differences: dict[str, Any] = {}
+        # Owner messages already written by this process; the store also deduplicates by key.
+        self._notified: set[str] = set()
+        # Requests for missing cutoff data, by cycle or tranche and cutoff; a restart may repeat them.
+        self._refreshes: dict[tuple[str, datetime], int] = {}
+        # Reads of each open cutoff of a placed order, so the bounded reads take turns.
+        self._reads: dict[tuple[str, datetime], int] = {}
+        # When each counted key was last used; a key unused for a day is forgotten.
+        self._used: dict[tuple[str, datetime], datetime] = {}
 
     @property
     def blocked_reason(self) -> str | None:
@@ -121,6 +150,8 @@ class CanonicalLoop:
 
     def run_once(self) -> LoopReport:
         report = LoopReport()
+        self._enabled_coins = self._read_enabled_coins_safely()
+        self._forget_old_requests()
         if not self._started:
             self._started = self._guarded("start", self._start)
         supervised = self._guarded("supervision", lambda: self._supervise(report))
@@ -139,6 +170,33 @@ class CanonicalLoop:
         report.blocked_reason = self._blocked_reason
         self._heartbeat(report)
         return report
+
+    def _forget_old_requests(self) -> None:
+        """Counts unused for a day are forgotten; keep memory bounded.
+
+        A key is forgotten by when it was last used, not by its cutoff: a cutoff older than a day
+        that is still being checked (after a long stop) keeps its count, so it still ends.
+        """
+
+        oldest = self._config.clock() - _OPEN_CUTOFF_LIMIT
+        for key in [key for key, used in self._used.items() if used < oldest]:
+            self._forget(key)
+
+    def _count(self, counts: dict[tuple[str, datetime], int], key: tuple[str, datetime]) -> None:
+        counts[key] = counts.get(key, 0) + 1
+        self._used[key] = self._config.clock()
+
+    def _forget(self, key: tuple[str, datetime]) -> None:
+        self._refreshes.pop(key, None)
+        self._reads.pop(key, None)
+        self._used.pop(key, None)
+
+    def _read_enabled_coins_safely(self) -> frozenset[str] | None:
+        try:
+            return self._read_enabled_coins()
+        except Exception as exc:  # noqa: BLE001 - an unreadable setting stops entries, never the loop.
+            _LOGGER.warning("enabled coins cannot be read: %s", type(exc).__name__)
+            return None
 
     # Error boundary -------------------------------------------------------
 
@@ -181,8 +239,8 @@ class CanonicalLoop:
                 for ledger in LifecycleTrancheStore(uow.connection).list_open()
                 if ledger.state == "MANUAL_INTERVENTION_REQUIRED"
             ]
-            if self._started and not report.supervision.facts_complete:
-                self._distrust(uow.connection, reason_code="EXCHANGE_FACTS_UNAVAILABLE")
+            if self._started:
+                self._stop_coins(uow.connection, report.supervision.problem_symbols, reason_code="ORDER_FACTS_UNAVAILABLE")
 
     def _monitor_pending_entries(self, report: LoopReport) -> None:
         cutoff = _floor(self._config.clock())
@@ -196,9 +254,12 @@ class CanonicalLoop:
     def _monitor_pending_entry(self, item: LifecycleSetSyncRecord, latest: datetime, report: LoopReport) -> None:
         """One cutoff per cycle, so a long backlog never delays supervision.
 
-        With a backlog the present market is checked first, then the missed cutoffs in order.
+        With a backlog the present market is checked first, then the missed cutoffs in order. Missing
+        data never cancels a placed order: that cutoff stays open and is checked when its data
+        arrives (v1.2.20 section 4.2).
         """
 
+        self._recheck_open_cutoffs(item, latest, report)
         with PostgresUnitOfWork(self._factory) as uow:
             chain = self._chain(uow.connection)
             cutoff = chain.next_pending_cutoff(placed=item.payload, latest=latest)
@@ -208,9 +269,21 @@ class CanonicalLoop:
             if ahead:
                 cutoff = latest
             condition_ids = chain.pending_condition_ids(placed=item.payload)
-        observations = self._situations.pending_observations(
-            symbol=item.symbol, cutoff=cutoff, condition_ids=condition_ids
-        )
+        observations = self._observations(item.symbol, cutoff, condition_ids, key=item.decision_cycle_id)
+        if observations is _LATE:
+            return
+        if observations is None:
+            if ahead:
+                # The newest cutoff is reached in order later; the backlog goes on meanwhile.
+                self._checked_ahead[item.decision_cycle_id] = latest
+                return
+            with PostgresUnitOfWork(self._factory) as uow:
+                unchecked = self._chain(uow.connection).defer_pending_cutoff(
+                    placed=item.payload, cutoff=cutoff, latest=latest
+                )
+            if unchecked:
+                self._notify_unchecked(item)
+            return
         with PostgresUnitOfWork(self._factory) as uow:
             self._chain(uow.connection).monitor_pending_entry(
                 placed=item.payload, cutoff=cutoff, observations=observations, ahead=ahead
@@ -218,6 +291,102 @@ class CanonicalLoop:
         if ahead:
             self._checked_ahead[item.decision_cycle_id] = latest
         report.pending_checks += 1
+
+    def _recheck_open_cutoffs(self, item: LifecycleSetSyncRecord, latest: datetime, report: LoopReport) -> None:
+        """Open cutoffs of a placed order; requests to the market stay bounded.
+
+        Per cycle at most `_OPEN_CUTOFF_READS` of them are read and one of them is requested again,
+        and each one is requested again at most `_DATA_REQUESTS` times; later cycles only read.
+        Cutoffs that may still be requested come first; among the rest the least read come first, so
+        cutoffs whose requests are used up take turns and never hold back newer ones.
+        """
+
+        with PostgresUnitOfWork(self._factory) as uow:
+            chain = self._chain(uow.connection)
+            open_cutoffs = chain.open_pending_cutoffs(placed=item.payload)
+            condition_ids = chain.pending_condition_ids(placed=item.payload) if open_cutoffs else ()
+        requested, read = False, 0
+        open_cutoffs = sorted(
+            open_cutoffs,
+            key=lambda cutoff: (
+                self._refreshes.get((item.decision_cycle_id, cutoff), 0) >= _DATA_REQUESTS,
+                self._reads.get((item.decision_cycle_id, cutoff), 0),
+                cutoff,
+            ),
+        )
+        for cutoff in open_cutoffs:
+            key = (item.decision_cycle_id, cutoff)
+            if cutoff < latest - _OPEN_CUTOFF_LIMIT:
+                # Given up without any cancel (v1.2.20 section 4.2): it is not requested again.
+                _LOGGER.warning("pending check gave up a cutoff without data: %s %s", item.decision_cycle_id, cutoff)
+                with PostgresUnitOfWork(self._factory) as uow:
+                    self._chain(uow.connection).close_pending_cutoff(placed=item.payload, cutoff=cutoff)
+                self._forget(key)
+                continue
+            if read >= _OPEN_CUTOFF_READS:
+                continue
+            read += 1
+            self._count(self._reads, key)
+            observations = self._situations.pending_observations(
+                symbol=item.symbol, cutoff=cutoff, condition_ids=condition_ids
+            )
+            if observations is None:
+                if not requested and self._refreshes.get(key, 0) < _DATA_REQUESTS:
+                    self._count(self._refreshes, key)
+                    self._situations.refresh(symbol=item.symbol, cutoff=cutoff)
+                    requested = True
+                continue
+            self._forget(key)
+            with PostgresUnitOfWork(self._factory) as uow:
+                chain = self._chain(uow.connection)
+                # Checked as a cutoff ahead: it changes no order of the others, only an INVALID counts.
+                chain.monitor_pending_entry(placed=item.payload, cutoff=cutoff, observations=observations, ahead=True)
+                chain.close_pending_cutoff(placed=item.payload, cutoff=cutoff)
+            report.pending_checks += 1
+
+    def _observations(self, symbol: str, cutoff: datetime, condition_ids, *, key: str):
+        """Observations of one cutoff, None when its data stays missing, or _LATE while waiting for it.
+
+        The data is requested again up to three times. Within 60 seconds after the cutoff nothing is
+        decided (v1.2.20 section 4); the wait never blocks the loop.
+        """
+
+        observations = self._situations.pending_observations(symbol=symbol, cutoff=cutoff, condition_ids=condition_ids)
+        if observations is not None:
+            self._forget((key, cutoff))
+            return observations
+        count = self._refreshes.get((key, cutoff), 0)
+        if count < _DATA_REQUESTS:
+            self._count(self._refreshes, (key, cutoff))
+            self._situations.refresh(symbol=symbol, cutoff=cutoff)
+            observations = self._situations.pending_observations(
+                symbol=symbol, cutoff=cutoff, condition_ids=condition_ids
+            )
+            if observations is not None:
+                self._forget((key, cutoff))
+                return observations
+        if count + 1 < _DATA_REQUESTS or self._config.clock() < cutoff + _DATA_WAIT:
+            return _LATE
+        self._forget((key, cutoff))
+        return None
+
+    def _notify_unchecked(self, item: LifecycleSetSyncRecord) -> None:
+        key = f"unchecked:{self._config.portfolio_id}:{item.decision_cycle_id}"
+        if key in self._notified:
+            return
+        try:
+            self._config.notify(
+                dedupe_key=key,
+                title="Ордер на вход не проверяется",
+                body=(
+                    f"Ордер на вход по {item.symbol} стоит на бирже, но данных рынка для проверки его условий "
+                    "нет уже две 5-минутные отметки подряд. Ордер не снят; он будет проверен, когда данные придут."
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - a missing message never changes the order.
+            _LOGGER.error("owner message could not be written: %s", type(exc).__name__)
+            return
+        self._notified.add(key)
 
     def _deliver_safety_messages(self) -> None:
         for consumer, message_type in _SAFETY_MESSAGES:
@@ -251,8 +420,8 @@ class CanonicalLoop:
                 self._client.dispatch_claimed(message)
                 report.messages += 1
         with PostgresUnitOfWork(self._factory) as uow:
-            if self._order_events_wait(uow.connection):
-                self._distrust(uow.connection, reason_code="ORDER_EVENTS_NOT_APPLIED")
+            waiting = {symbol for symbol, _ in self._undelivered_events(uow.connection)}
+            self._stop_coins(uow.connection, waiting, reason_code="ORDER_EVENTS_NOT_APPLIED")
 
     def _deliver_messages(self, report: LoopReport) -> None:
         self._deliver_order_events(report)
@@ -287,9 +456,9 @@ class CanonicalLoop:
         )
         report.created = submission.created
         report.waiting = submission.waiting
-        if not submission.facts_complete:
+        if submission.problem_symbols:
             with PostgresUnitOfWork(self._factory) as uow:
-                self._distrust(uow.connection, reason_code="SUBMISSION_OUTCOME_UNKNOWN")
+                self._stop_coins(uow.connection, submission.problem_symbols, reason_code="SUBMISSION_OUTCOME_UNKNOWN")
 
     def _entry_permission(self, ledger: TrancheLedger, report: LoopReport) -> EntryPermission:
         """Portfolio answers for the coin, Set for the market; one cutoff per cycle, oldest first."""
@@ -303,12 +472,17 @@ class CanonicalLoop:
                 return EntryPermission(EntryDecision.END, "COIN_DISABLED")
             check = self._chain(uow.connection).entry_check(ledger, latest=latest)
         if check.next_cutoff is not None:
-            observations = self._situations.pending_observations(
-                symbol=symbol, cutoff=check.next_cutoff, condition_ids=check.condition_ids
+            observations = self._observations(
+                symbol, check.next_cutoff, check.condition_ids, key=ledger.identity["decision_cycle_id"]
             )
+            if observations is _LATE:
+                return EntryPermission(EntryDecision.WAIT, "SITUATION_DATA_LATE")
             with PostgresUnitOfWork(self._factory) as uow:
                 chain = self._chain(uow.connection)
-                chain.record_entry_check(ledger, cutoff=check.next_cutoff, observations=observations)
+                if observations is None:
+                    chain.defer_entry_check(ledger, cutoff=check.next_cutoff)
+                else:
+                    chain.record_entry_check(ledger, cutoff=check.next_cutoff, observations=observations)
                 check = chain.entry_check(ledger, latest=latest)
             report.pending_checks += 1
         if check.validity is F013PendingValidity.INVALID:
@@ -317,19 +491,25 @@ class CanonicalLoop:
             return EntryPermission(EntryDecision.END, "SITUATION_UNAVAILABLE")
         if check.next_cutoff is not None:
             return EntryPermission(EntryDecision.WAIT, "SITUATION_CHECK_BEHIND")
+        if check.deferred:
+            return EntryPermission(EntryDecision.WAIT, "SITUATION_DEFERRED")
         return EntryPermission(EntryDecision.SEND)
 
     def _create_refusal(self, connection, ledger: TrancheLedger) -> str | None:
         """Everything that must hold at the moment of the create call, from stored facts only."""
 
         symbol, portfolio = ledger.identity["symbol"], self._portfolio(connection)
-        if self._order_events_wait(connection):
+        events = self._undelivered_events(connection)
+        # An unapplied result may reach the daily loss limit; any other event concerns its coin only.
+        if any(realized or event_symbol == symbol.upper() for event_symbol, realized in events):
             return "ORDER_EVENTS_NOT_APPLIED"
         if portfolio.coin_enabled(symbol) is not True:
             return "COIN_NOT_ENABLED"
         check = self._chain(connection).entry_check(ledger, latest=_floor(self._config.clock()))
         if check.validity is not F013PendingValidity.VALID or check.next_cutoff is not None:
             return "SITUATION_CHECK_BEHIND"
+        if check.deferred:
+            return "SITUATION_DEFERRED"
         if portfolio.state().health_of(symbol) is not PortfolioHealth.LIVE:
             return "ACCOUNT_NOT_CONFIRMED"
         return None
@@ -355,31 +535,97 @@ class CanonicalLoop:
 
         with PostgresUnitOfWork(self._factory) as uow:
             state = self._portfolio(uow.connection).state()
-            events_wait = self._order_events_wait(uow.connection)
         # An attempt recorded as failed may still have reached the exchange.
-        if not state.fully_confirmed and self._pump.recheck_failed():
-            with PostgresUnitOfWork(self._factory) as uow:
-                self._distrust(uow.connection, reason_code="LATE_ORDER_FOUND")
+        if not state.fully_confirmed:
+            late = self._pump.recheck_failed()
+            if late:
+                with PostgresUnitOfWork(self._factory) as uow:
+                    self._stop_coins(uow.connection, late, reason_code="LATE_ORDER_FOUND")
+                return
+        if report.created:
             return
-        if events_wait or report.created or not report.supervision.facts_complete:
-            return
-        snapshot = self._account.snapshot()
+        # The revision from before the snapshot: a change in between voids the comparison.
+        with PostgresUnitOfWork(self._factory) as uow:
+            read_revision = self._portfolio(uow.connection).state().revision
+        snapshot = self._account_snapshot()
         with PostgresUnitOfWork(self._factory) as uow:
             portfolio = self._portfolio(uow.connection)
-            portfolio.state()
-            open_orders = {item.client_order_id for item in LifecycleTrancheStore(uow.connection).list_open()}
-            uncertain = any(
-                item.lifecycle_state in {"SUBMITTING", "SUBMISSION_UNCERTAIN"}
-                and item.target_client_order_id in open_orders
+            state = portfolio.state()
+            open_orders = {item.client_order_id: item for item in LifecycleTrancheStore(uow.connection).list_open()}
+            # Coins whose facts this cycle cannot settle are neither compared nor confirmed.
+            unresolved = set(report.supervision.problem_symbols)
+            unresolved |= {symbol for symbol, _ in self._undelivered_events(uow.connection)}
+            unresolved |= {
+                open_orders[item.target_client_order_id].identity["symbol"].upper()
                 for item in LifecycleSubmissionStore(uow.connection).unresolved()
-            )
-            self._differences = portfolio.confirm(
+                if item.lifecycle_state in {"SUBMITTING", "SUBMISSION_UNCERTAIN"}
+                and item.target_client_order_id in open_orders
+            }
+            # Sides on which the bot itself has a live order or sent a create call (v1.2.20 section 1.4).
+            # An entry that was never sent explains nothing on the account. The ledger stays
+            # READY_TO_SUBMIT while its create call is in flight, so the submission row decides.
+            sent = {
+                item.target_client_order_id
+                for item in LifecycleSubmissionStore(uow.connection).unresolved()
+                if item.lifecycle_state != "READY_TO_SUBMIT" or item.dispatch_attempts > 0
+            }
+            bot_sides = {
+                (ledger.identity["symbol"].upper(), ledger.direction)
+                for ledger in (
+                    *open_orders.values(),
+                    *recent_failed_dispatches(uow.connection, now=self._config.clock()),
+                )
+                if ledger.state != "READY_TO_SUBMIT" or ledger.client_order_id in sent
+            }
+            comparison = portfolio.confirm(
                 snapshot,
                 at=_text_time(self._config.clock()),
-                uncertain_submissions=uncertain,
-                read_revision=state.revision,
+                uncertain_symbols=unresolved,
+                bot_sides=bot_sides,
+                read_revision=read_revision,
                 seen=self._differences,
             )
+        self._differences = comparison.differences
+        if comparison.unexplained:
+            self._notify_unexplained(comparison.unexplained)
+
+    def _notify_unexplained(self, unexplained: tuple[tuple[str, str, str, str], ...]) -> None:
+        """One message per incident, after the stop is committed; a failed write never blocks the loop."""
+
+        for symbol, side, position, entry in unexplained:
+            key = f"unexplained:{self._config.portfolio_id}:{symbol}:{side}:{position}:{entry}"
+            if key in self._notified:
+                continue
+            try:
+                self._config.notify(
+                    dedupe_key=key,
+                    title="Новые входы остановлены",
+                    body=(
+                        f"На счёте есть позиция или ордер, которые бот не может объяснить: {symbol} {side}, "
+                        f"позиция {position}, ордер на вход {entry}. Новые входы по всем монетам стоят, "
+                        "пока это не исчезнет. Открытые позиции сохраняют защиту."
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - the stop is already in force; the message is retried.
+                _LOGGER.error("owner message could not be written: %s", type(exc).__name__)
+                continue
+            self._notified.add(key)
+
+    def _account_snapshot(self):
+        """A missing or incomplete reading is repeated before the account counts as unreadable."""
+
+        snapshot = None
+        for attempt in range(self._read_attempts):
+            if attempt:
+                self._read_pause()
+            try:
+                snapshot = self._account.snapshot()
+            except Exception as exc:  # noqa: BLE001 - a failed reading is a missing reading.
+                _LOGGER.warning("account reading failed: %s", type(exc).__name__)
+                snapshot = None
+            if snapshot is not None and snapshot.complete:
+                break
+        return snapshot
 
     # Shared ---------------------------------------------------------------
 
@@ -389,11 +635,16 @@ class CanonicalLoop:
     def _portfolio(self, connection) -> CanonicalPortfolio:
         return self._config.portfolio(connection)
 
-    def _order_events_wait(self, connection) -> bool:
-        return DurableMessageStore(connection).has_undelivered(consumer="Portfolio", message_type="ORDER_EVENT")
+    def _undelivered_events(self, connection) -> tuple[tuple[str, bool], ...]:
+        return DurableMessageStore(connection).undelivered_order_events(consumer="Portfolio")
 
-    def _distrust(self, connection, *, reason_code: str) -> None:
-        self._portfolio(connection).distrust(at=_text_time(self._config.clock()), reason_code=reason_code)
+    def _stop_coins(self, connection, symbols, *, reason_code: str) -> None:
+        """Each coin stops on its own; a coin the portfolio does not know makes the account unknown."""
+
+        portfolio, at = self._portfolio(connection), _text_time(self._config.clock())
+        for symbol in sorted(symbols):
+            if not portfolio.stop_coin(symbol=symbol, at=at, reason_code=reason_code):
+                portfolio.distrust(at=at, reason_code=reason_code)
 
     def _heartbeat(self, report: LoopReport) -> None:
         if report.blocked_reason is not None:

@@ -70,6 +70,11 @@ class CoinPortfolioState:
     # Released by Order Events, but not yet confirmed by account facts: other coins may not use it.
     unconfirmed_released_capital: str = "0"
     unconfirmed_released_tranches: int = 0
+    # Set when the coin is stopped by a problem rather than by an ordinary event (v1.2.20 section 1.2).
+    # Until it is confirmed it counts against the global limits with at least its whole allocation.
+    problem_reason: str | None = None
+    problem_capital: str = "0"
+    problem_tranches: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.symbol, str) or not self.symbol:
@@ -85,6 +90,38 @@ class CoinPortfolioState:
             raise PortfolioStateError("unconfirmed_released_tranches must be a nonnegative integer")
         if self.health is PortfolioHealth.LIVE and (released != "0" or tranches):
             raise PortfolioStateError("a confirmed coin has no unconfirmed released capacity")
+        if self.problem_reason is not None and (not isinstance(self.problem_reason, str) or not self.problem_reason):
+            raise PortfolioStateError("problem_reason must be a non-empty string or null")
+        problem_capital = _decimal_text(self.problem_capital, field="problem_capital")
+        object.__setattr__(self, "problem_capital", problem_capital)
+        problem_tranches = self.problem_tranches
+        if not isinstance(problem_tranches, int) or isinstance(problem_tranches, bool) or problem_tranches < 0:
+            raise PortfolioStateError("problem_tranches must be a nonnegative integer")
+        if self.problem_reason is None and (problem_capital != "0" or problem_tranches):
+            raise PortfolioStateError("only a coin stopped by a problem reserves its allocation")
+        if self.health is PortfolioHealth.LIVE and self.problem_reason is not None:
+            raise PortfolioStateError("a confirmed coin has no problem")
+
+    @property
+    def uncertain_capital(self) -> Decimal:
+        """What this coin adds to the global cap beyond its committed capital until it is confirmed."""
+
+        committed = sum(
+            (
+                Decimal(self.buckets.held_committed_capital),
+                Decimal(self.buckets.reserved_committed_capital),
+                Decimal(self.buckets.filled_committed_capital),
+                Decimal(self.buckets.closing_retained_committed_capital),
+            ),
+            Decimal("0"),
+        )
+        reserve = max(Decimal(self.problem_capital) - committed, Decimal("0"))
+        return Decimal(self.unconfirmed_released_capital) + reserve
+
+    @property
+    def uncertain_tranches(self) -> int:
+        reserve = max(self.problem_tranches - self.buckets.committed_tranches, 0)
+        return self.unconfirmed_released_tranches + reserve
 
     def to_payload(self) -> dict[str, Any]:
         payload = {"symbol": self.symbol, **self.buckets.to_payload(), "cooldown_until": self.cooldown_until}
@@ -95,6 +132,12 @@ class CoinPortfolioState:
                 "unconfirmed_released_capital": self.unconfirmed_released_capital,
                 "unconfirmed_released_tranches": self.unconfirmed_released_tranches,
             }
+            if self.problem_reason is not None:
+                payload["confirmation"].update(
+                    problem_reason=self.problem_reason,
+                    problem_capital=self.problem_capital,
+                    problem_tranches=self.problem_tranches,
+                )
         return payload
 
     @classmethod
@@ -150,14 +193,19 @@ class PortfolioState:
 
     @property
     def unconfirmed_released_capital(self) -> str:
-        """Counts against the global cap until the coin that released it is confirmed."""
+        """Counts against the global cap until the coin is confirmed: released capacity, and the
+        allocation that a coin stopped by a problem may still use."""
 
-        total = sum((Decimal(coin.unconfirmed_released_capital) for coin in self.coins), Decimal("0"))
+        total = sum((coin.uncertain_capital for coin in self.coins), Decimal("0"))
         return _decimal_text(str(total), field="unconfirmed_released_capital")
 
     @property
     def unconfirmed_released_tranches(self) -> int:
-        return sum(coin.unconfirmed_released_tranches for coin in self.coins)
+        return sum(coin.uncertain_tranches for coin in self.coins)
+
+    @property
+    def problem_coins(self) -> tuple[str, ...]:
+        return tuple(coin.symbol for coin in self.coins if coin.problem_reason is not None)
 
     def to_payload(self) -> dict[str, Any]:
         return {
