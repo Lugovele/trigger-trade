@@ -121,12 +121,12 @@ def test_start_is_refused_when_btc_is_the_only_coin(tmp_path, no_database, caplo
     assert _refused(demo_env(path), caplog=caplog).reason_code == "NO_COINS"
 
 
-@pytest.mark.parametrize("value", [0, "1", None, True, 1.0, 2])
-def test_start_is_refused_unless_the_key_is_exactly_read_only(rules_db, no_database, caplog, value):
+@pytest.mark.parametrize("value", ["0", "1", None, True, False, 1.0, 2])
+def test_start_is_refused_unless_the_venue_states_the_key_access(rules_db, no_database, caplog, value):
     caplog.set_level(logging.DEBUG)
     venue = FakeDemoVenue()
     venue.read_only = value
-    assert _refused(demo_env(rules_db), venue=venue, caplog=caplog).reason_code == "KEY_NOT_READ_ONLY"
+    assert _refused(demo_env(rules_db), venue=venue, caplog=caplog).reason_code == "KEY_NOT_ACCEPTED"
     assert venue.methods.keys() == {"GET"}
 
 
@@ -134,7 +134,7 @@ def test_start_is_refused_when_the_key_check_cannot_be_read(rules_db, no_databas
     caplog.set_level(logging.DEBUG)
     venue = FakeDemoVenue()
     venue.outage.add("/v5/user/query-api")
-    assert _refused(demo_env(rules_db), venue=venue, caplog=caplog).reason_code == "KEY_NOT_READ_ONLY"
+    assert _refused(demo_env(rules_db), venue=venue, caplog=caplog).reason_code == "KEY_NOT_ACCEPTED"
 
 
 def test_start_is_refused_with_clock_skew(rules_db, no_database, caplog):
@@ -156,7 +156,8 @@ def test_start_is_refused_when_the_schema_is_owned(rules_db, monkeypatch, caplog
     assert _refused(demo_env(rules_db), caplog=caplog).reason_code == "SCHEMA_NOT_OWNED"
 
 
-def test_credentials_are_reported_only_as_present(rules_db, monkeypatch, caplog):
+@pytest.mark.parametrize(("value", "access"), [(1, "READ_ONLY"), (0, "READ_WRITE")])
+def test_a_read_only_or_read_write_key_passes_and_is_reported(rules_db, monkeypatch, caplog, value, access):
     caplog.set_level(logging.INFO)
 
     def owned(**kwargs):
@@ -165,9 +166,12 @@ def test_credentials_are_reported_only_as_present(rules_db, monkeypatch, caplog)
         raise ConfigError("owned")
 
     monkeypatch.setattr(launcher, "claim_canonical_schema", owned)
-    _refused(demo_env(rules_db), caplog=caplog)
+    venue = FakeDemoVenue()
+    venue.read_only = value
+    assert _refused(demo_env(rules_db), venue=venue, caplog=caplog).reason_code == "SCHEMA_NOT_OWNED"
     assert "demo credentials: present" in caplog.text
-    assert "read_only=true" in caplog.text
+    assert f"key access: {access}" in caplog.text
+    assert venue.methods.keys() == {"GET"}
     assert FAKE_KEY not in caplog.text and FAKE_SECRET not in caplog.text
 
 
@@ -257,7 +261,7 @@ def _process(venue: FakeDemoVenue, *, lock=None, now=None):
         port=port,
         store=store,
         clock=lambda: clock["now"],
-        read_only_at=clock["now"],
+        key_checked_at=clock["now"],
     )
     process.loop = _Loop()
     return process, store, clock
@@ -287,7 +291,7 @@ def test_clock_skew_skips_the_cycle_but_not_the_process():
     assert process.run_once().ran and process.loop.runs == 1
 
 
-def test_read_only_key_is_rechecked_hourly_and_a_failure_stops_the_cycles(caplog):
+def test_key_is_rechecked_hourly_and_a_failure_stops_the_cycles(caplog):
     caplog.set_level(logging.DEBUG)
     venue = FakeDemoVenue()
     process, _, clock = _process(venue)
@@ -298,9 +302,12 @@ def test_read_only_key_is_rechecked_hourly_and_a_failure_stops_the_cycles(caplog
     assert venue.calls["/v5/user/query-api"] == 1
     clock["now"] += timedelta(minutes=61)
     venue.read_only = 0
+    assert process.run_once().ran
+    clock["now"] += timedelta(minutes=61)
+    venue.read_only = None
     cycle = process.run_once()
-    assert cycle.stopped_reason == "KEY_NOT_READ_ONLY"
-    assert process.loop.runs == 2
+    assert cycle.stopped_reason == "KEY_NOT_ACCEPTED"
+    assert process.loop.runs == 3
     assert FAKE_KEY not in caplog.text and FAKE_SECRET not in caplog.text
 
 

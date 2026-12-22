@@ -205,6 +205,37 @@ def test_venue_facts_need_proven_hedge_mode_and_isolated_margin():
         assert other.hard_facts(symbol="BTCUSDT") is not None
 
 
+@pytest.mark.parametrize(
+    ("margin", "indexes", "proven"),
+    [
+        ("ISOLATED_MARGIN", (1, 2), True),
+        ("REGULAR_MARGIN", (1, 2), True),
+        ("REGULAR_MARGIN", (0,), True),
+        ("ISOLATED_MARGIN", (0,), True),
+        ("ISOLATED_MARGIN", (0, 1, 2), False),
+        ("ISOLATED_MARGIN", (1,), False),
+        ("ISOLATED_MARGIN", (), False),
+        ("PORTFOLIO_MARGIN", (1, 2), False),
+        (None, (1, 2), False),
+        (["REGULAR_MARGIN"], (1, 2), False),
+    ],
+)
+def test_cross_margin_and_one_way_mode_are_accepted_only_while_observing(margin, indexes, proven):
+    venue = _venue_with_facts(margin=margin, indexes=indexes)
+    port, _, _ = _port(venue)
+    facts = BybitVenueFactsCache(
+        port._reader,
+        symbols=("BTCUSDT",),
+        venue_facts_builder=lambda instrument: {},
+        clock=lambda: T0,
+        observe_only=True,
+    )
+    facts.refresh()
+    assert facts.mode_proven("BTCUSDT") is proven
+    assert facts.margin_mode == (margin if isinstance(margin, str) else "UNKNOWN")
+    assert (facts.venue_facts("BTCUSDT") is not None) is proven
+
+
 def test_venue_facts_never_raise():
     def builder(instrument):
         raise ValueError(f"bad {FAKE_KEY}")

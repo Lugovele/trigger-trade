@@ -7,7 +7,8 @@ Plan: docs/architecture/CANONICAL_DEMO_RUNTIME_PLAN_V1.md section 2.5.
 
 No create or cancel call can leave the process: the loop runs with `entries_enabled=False`, the
 port has no write path, the transport refuses everything but GET to the demo host, no conformance
-report enables exposure changes, and the key must be read-only (`readOnly == 1`).
+report enables exposure changes. The key may be read-only or read-write (owner decision); which one
+is logged.
 
 The process refuses to start unless every check passes, owns its PostgreSQL schema through an
 advisory lock (lost lock: the process stops and never takes it again), pins the trading rules
@@ -35,8 +36,8 @@ from triggertrade.execution.bybit_canonical import (
     BybitCanonicalPort,
     BybitVenueFactsCache,
     ReadOnlyBybitReader,
-    check_read_only_key,
     measure_clock_skew,
+    read_key_access,
     research_v1_venue_facts_builder,
 )
 from triggertrade.market_data.bybit_live_source import CONTEXT_SYMBOL, BybitLiveMarketSource
@@ -62,7 +63,10 @@ PORTFOLIO_ID = "portfolio-bybit-demo"
 LAUNCHER_COMPONENT = "canonical_chain_demo"
 CYCLE_PAUSE_SECONDS = 2.0
 READ_PAUSE_SECONDS = 1.0
-READ_ONLY_RECHECK = timedelta(hours=1)
+# Stage A. Cross margin and one-way mode are accepted only while entries are off: grant facts
+# describe isolated margin and hedge mode.
+ENTRIES_ENABLED = False
+KEY_RECHECK = timedelta(hours=1)
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -166,10 +170,11 @@ def build_canonical_demo_process(
         transport=transport,
     )
     reader = ReadOnlyBybitReader(client)
-    if not check_read_only_key(reader):
-        raise CanonicalDemoRefused("KEY_NOT_READ_ONLY", "the demo API key is not proven read-only")
-    read_only_at = clock()
-    _LOGGER.info("read_only=true at %s", _text_time(read_only_at))
+    access = read_key_access(reader)
+    if access is None:
+        raise CanonicalDemoRefused("KEY_NOT_ACCEPTED", "the venue did not confirm the demo API key")
+    key_checked_at = clock()
+    _LOGGER.info("key access: %s at %s", access, _text_time(key_checked_at))
     skew = measure_clock_skew(reader)
     if not skew.ok:
         raise CanonicalDemoRefused("CLOCK_SKEW", f"clock check against the venue failed: {skew.reason_code}")
@@ -192,7 +197,7 @@ def build_canonical_demo_process(
             served=served,
             db_path=db_path,
             clock=clock,
-            read_only_at=read_only_at,
+            key_checked_at=key_checked_at,
             message_store=MessageStore(db_path),
             current_rules=TradingRulesStore(db_path, timeout=1.0).get_current,
         )
@@ -244,7 +249,7 @@ def _assemble(
     served: tuple[str, ...],
     db_path,
     clock: Callable[[], datetime],
-    read_only_at: datetime,
+    key_checked_at: datetime,
     message_store,
     current_rules: Callable[[], Any],
 ) -> CanonicalDemoProcess:
@@ -255,7 +260,11 @@ def _assemble(
 
     factory = PostgresConnectionFactory(dsn=dsn, schema=schema)
     facts = BybitVenueFactsCache(
-        reader, symbols=served, venue_facts_builder=research_v1_venue_facts_builder(pinned), clock=clock
+        reader,
+        symbols=served,
+        venue_facts_builder=research_v1_venue_facts_builder(pinned),
+        clock=clock,
+        observe_only=not ENTRIES_ENABLED,
     )
     source = BybitLiveMarketSource(client=client, symbols=coins, instruments=facts.instrument, clock=clock)
     port = BybitCanonicalPort(reader=reader, facts=facts, symbols=served, clock=clock)
@@ -279,7 +288,7 @@ def _assemble(
         port=port,
         store=PostgresRuntimeStore(factory),
         clock=clock,
-        read_only_at=read_only_at,
+        key_checked_at=key_checked_at,
     )
     process.loop = CanonicalLoop(
         factory=factory,
@@ -291,7 +300,7 @@ def _assemble(
         heartbeats=process.heartbeats,
         conformance=None,
         read_pause=lambda: process.pause(READ_PAUSE_SECONDS),
-        entries_enabled=False,
+        entries_enabled=ENTRIES_ENABLED,
     )
     _LOGGER.info(
         "canonical chain demo assembled: observe-only, schema owned, coins %s, context %s",
@@ -347,7 +356,7 @@ class CanonicalDemoProcess:
         port: BybitCanonicalPort,
         store: PostgresRuntimeStore,
         clock: Callable[[], datetime],
-        read_only_at: datetime,
+        key_checked_at: datetime,
     ) -> None:
         self.lock = lock
         self.client = client
@@ -359,7 +368,7 @@ class CanonicalDemoProcess:
         self.heartbeats = _CountingHeartbeats(store, self.counters)
         self.loop: Any = None
         self._clock = clock
-        self._read_only_at = read_only_at
+        self._key_checked_at = key_checked_at
         self._stop = threading.Event()
         self.stopped_reason: str | None = None
 
@@ -397,11 +406,12 @@ class CanonicalDemoProcess:
             self._launcher_heartbeat("DEGRADED", f"cycle_skipped:{skew.reason_code}")
             return CanonicalDemoCycle(ran=False, skipped_reason=skew.reason_code)
         now = self._clock()
-        if now - self._read_only_at >= READ_ONLY_RECHECK:
-            if not check_read_only_key(self.reader):
-                return self._halt("KEY_NOT_READ_ONLY")
-            self._read_only_at = now
-            _LOGGER.info("read_only=true at %s", _text_time(now))
+        if now - self._key_checked_at >= KEY_RECHECK:
+            access = read_key_access(self.reader)
+            if access is None:
+                return self._halt("KEY_NOT_ACCEPTED")
+            self._key_checked_at = now
+            _LOGGER.info("key access: %s at %s", access, _text_time(now))
         for name, step in (("venue facts refresh", self.facts.refresh), ("market poll", self.source.poll)):
             try:
                 step()
@@ -433,6 +443,8 @@ class CanonicalDemoProcess:
             "transport_failed": str(transport.failed),
             "port_submit_refusals": str(self.port.submit_refusals),
             "port_cancel_noops": str(self.port.cancel_noops),
+            "margin_mode": self.facts.margin_mode,
+            "position_modes": ",".join(f"{name}={count}" for name, count in sorted(self.facts.position_modes().items())),
             "venue_facts_refresh_failures": str(self.facts.refresh_failures),
         }
         totals: Counter[str] = Counter()

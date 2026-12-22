@@ -184,6 +184,31 @@ def test_e2e_rules_searchable_coin_editor_and_save_version(dashboard_base_url):
         assert "v2" in desktop.locator(".history-panel").inner_text()
 
 
+def test_e2e_stop_loss_switch_shows_and_saves_the_stored_mode(dashboard_base_url):
+    with chromium_page() as page:
+        page.goto(f"{dashboard_base_url}/rules", wait_until="domcontentloaded")
+        desktop = page.locator("#tt-desktop-reference")
+        desktop.locator('[data-config="rules"]').click()
+        row = desktop.locator(".rule-row").filter(has=page.get_by_text("Stop Loss", exact=True))
+        active = row.locator(".mode-btn.active")
+        active.filter(has_text="Fixed").wait_for()
+
+        for mode in ("Dynamic", "Fixed"):
+            row.locator(".mode-btn", has_text=mode).click()
+            with page.expect_response(lambda response: response.url.endswith("/api/rules/versions")) as saved:
+                desktop.locator(".save-btn").click()
+            assert saved.value.status == 201
+            position = saved.value.json()["rules"]["position_rules"]
+            assert position["stop_loss_mode"] == mode.upper()
+            assert position["stop_loss_pct"] not in (None, "")
+            assert active.all_inner_texts() == [mode]
+
+        page.reload(wait_until="domcontentloaded")
+        desktop.locator('[data-config="rules"]').click()
+        active.filter(has_text="Fixed").wait_for()
+        assert active.all_inner_texts() == ["Fixed"]
+
+
 def test_e2e_research_create_detail_backtest_demo_compare_export_and_reject(dashboard_base_url):
     with chromium_page() as page:
         page.goto(f"{dashboard_base_url}/research", wait_until="domcontentloaded")

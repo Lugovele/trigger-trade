@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 from typing import Callable
@@ -43,7 +45,7 @@ class TradingRulesStore:
         with self._connect() as conn:
             initial_hash = semantic_hash(draft)
             existing_v1 = conn.execute("SELECT * FROM trading_rules_versions WHERE version = ?", ("v1",)).fetchone()
-            if existing_v1 is not None and existing_v1["config_hash"] != initial_hash:
+            if existing_v1 is not None and not _same_rules(existing_v1, initial_hash):
                 raise TradingRulesError("immutable v1 trading rules version conflicts with configured bootstrap")
             current = self._get_current(conn)
             if current is not None:
@@ -333,6 +335,26 @@ _VERSION_COLUMNS = (
     "schema_version",
     "payload",
 )
+
+
+def _same_rules(row: sqlite3.Row, expected_hash: str) -> bool:
+    """True when the stored version holds the expected rules, whatever payload format it was written in.
+
+    A version written before newer fields existed hashes differently although its rules are the same.
+    It is accepted only when its payload is intact (matches its own hash), holds no field this program
+    does not know, and reads as the same rules; the stored row is never rewritten.
+    """
+
+    if row["config_hash"] == expected_hash:
+        return True
+    if sha256(row["payload"].encode("utf-8")).hexdigest() != row["config_hash"]:
+        return False
+    draft = draft_from_json(row["payload"])
+    stored, known = json.loads(row["payload"]), json.loads(draft_to_json(draft))
+    coin_fields = {name for coin in known["coins"] for name in coin}
+    if set(stored) - set(known) or any(set(coin) - coin_fields for coin in stored["coins"]):
+        return False
+    return semantic_hash(draft) == expected_hash
 
 
 def _row_to_version(row: sqlite3.Row, current_id: str | None) -> TradingRulesVersion:

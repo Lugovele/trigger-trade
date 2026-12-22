@@ -225,11 +225,11 @@ Do not mutate SQLite trigger/rules state to make research active. Do not promote
 
 ## Canonical Chain On Bybit Demo, Stage A (Observe-Only)
 
-Plan: `docs/architecture/CANONICAL_DEMO_RUNTIME_PLAN_V1.md`. Stage A reads the market and the Bybit Demo account, finds entries and ends each one at once as "would have entered" (`CREATES_NOT_ENABLED`). No order is created or cancelled: the loop runs with entries disabled, the port has no write path, the transport refuses everything but GET to `api-demo.bybit.com`, and the key must be read-only.
+Plan: `docs/architecture/CANONICAL_DEMO_RUNTIME_PLAN_V1.md`. Stage A reads the market and the Bybit Demo account, finds entries and ends each one at once as "would have entered" (`CREATES_NOT_ENABLED`). No order is created or cancelled: the loop runs with entries disabled, the port has no write path, and the transport refuses everything but GET to `api-demo.bybit.com`.
 
 Before the first start (owner):
 
-1. On Bybit Demo create a **read-only** API key for an account used by the bot only (no manual orders or positions on it). Set hedge mode and isolated margin on that account; the bot only checks them.
+1. On Bybit Demo create an API key (read-only is enough; a read-write key also works) for an account used by the bot only (no manual orders or positions on it). Stage A accepts the margin and position modes the account has (isolated or cross, hedge or one-way) and only reports them.
 2. Put the key into `.env` (never into Git, tickets or screenshots).
 3. In the settings, check the current trading rules version: it must allow both directions (LONG_SHORT). The version current at start is pinned for the life of the process; later changes apply only to which coins are enabled.
 
@@ -257,19 +257,19 @@ $env:TRIGGERTRADE_PROCESS_ROLE = "canonical-chain-demo"
 python -m triggertrade.services.runtime
 ```
 
-The process refuses to start (exit code 2, a reason code in the log) without `--bybit-demo`, without `TRIGGERTRADE_CANONICAL_CHAIN_DEMO=enabled`, without `--observe-only`, with live trading configured, when the Bybit Demo environment check fails, without credentials, without the PostgreSQL DSN or a valid dedicated schema, without a current LONG_SHORT rules version, with a key that is not proven read-only (`readOnly` exactly 1), with clock skew or a round trip over 1 s against the venue time, when another process owns the schema, or when the schema already holds TriggerTrade tables without the canonical owner marker.
+The process refuses to start (exit code 2, a reason code in the log) without `--bybit-demo`, without `TRIGGERTRADE_CANONICAL_CHAIN_DEMO=enabled`, without `--observe-only`, with live trading configured, when the Bybit Demo environment check fails, without credentials, without the PostgreSQL DSN or a valid dedicated schema, without a current LONG_SHORT rules version, with a key the venue does not confirm, with clock skew or a round trip over 1 s against the venue time, when another process owns the schema, or when the schema already holds TriggerTrade tables without the canonical owner marker.
 
 While it runs:
 
-- each cycle checks that it still holds the schema lock (lost: the process stops with exit code 3 and never takes the lock again), checks clock skew (failure skips only that cycle, heartbeat `canonical_chain_demo` DEGRADED), re-checks the read-only key about every hour (failure stops the process), then refreshes venue facts, polls the market and runs one loop cycle;
+- each cycle checks that it still holds the schema lock (lost: the process stops with exit code 3 and never takes the lock again), checks clock skew (failure skips only that cycle, heartbeat `canonical_chain_demo` DEGRADED), re-checks the key about every hour (failure stops the process), then refreshes venue facts, polls the market and runs one loop cycle;
 - heartbeats `canonical_chain_loop` and `canonical_chain_demo` in the canonical schema carry request counters (`transport_post_calls` must stay `0`), refusals and market data gaps; no balances, account ids or key data;
 - the ordinary trading worker refuses a schema carrying the canonical owner marker, at start and at every cycle.
 
 Stop with Ctrl+C (or SIGTERM in a container); the schema lock is released with the connection.
 
-Manual smoke check by the owner (after the read-only demo key is in `.env`):
+Manual smoke check by the owner (after the demo key is in `.env`):
 
-1. `--once`: exit code 0, log lines "demo credentials: present", "read_only=true", "pinned trading rules version", heartbeats RUNNING, `transport_post_calls` 0.
+1. `--once`: exit code 0, log lines "demo credentials: present", "key access", "pinned trading rules version", heartbeats RUNNING, `transport_post_calls` 0.
 2. Run for at least 24 hours across UTC midnight: the accounting day is proven, no BLOCKED heartbeat, no unexplained position message.
 3. A short network cut: cycles report missing facts (DEGRADED or counters), never BLOCKED; after the network returns the cycles continue.
 

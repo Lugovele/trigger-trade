@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from hashlib import sha256
+import json
 
 import pytest
 
@@ -177,6 +179,83 @@ def test_bootstrap_checks_immutable_v1_conflict_even_when_current_pointer_exists
 
     with pytest.raises(TradingRulesError, match="v1"):
         service.ensure_initial_version(conflicting_config)
+
+
+_FIELDS_ADDED_AFTER_V1 = ("stop_loss_mode", "minimum_risk_reward_enabled", "minimum_tranche_capital", "cooldown_minutes")
+
+
+def _store_v1_in_the_older_format(path, *, change=None):
+    """Rewrite the stored v1 as a program without the newer rule fields wrote it."""
+
+    store = TradingRulesStore(path)
+    with store._connect() as conn:  # intentional white-box legacy setup
+        payload = json.loads(conn.execute("SELECT payload FROM trading_rules_versions").fetchone()["payload"])
+        for name in _FIELDS_ADDED_AFTER_V1:
+            del payload[name]
+        payload.update(change or {})
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = sha256(raw.encode("utf-8")).hexdigest()
+        version_id = f"trules-v1-{digest[:16]}"
+        conn.execute(
+            "UPDATE trading_rules_versions SET rules_version_id = ?, config_hash = ?, payload = ?", (version_id, digest, raw)
+        )
+        conn.execute("UPDATE trading_rules_current SET rules_version_id = ?", (version_id,))
+        conn.execute("UPDATE trading_rules_coin_rules SET rules_version_id = ?", (version_id,))
+    return version_id, raw
+
+
+def _stored_v1(path):
+    with TradingRulesStore(path)._connect() as conn:
+        return tuple(conn.execute("SELECT * FROM trading_rules_versions WHERE version = 'v1'").fetchone())
+
+
+def test_v1_stored_in_an_older_format_is_accepted_unchanged_and_can_be_followed_by_v2(tmp_path):
+    path = tmp_path / "rules.sqlite3"
+    service = TradingRulesService(TradingRulesStore(path))
+    service.ensure_initial_version(_config(path))
+    version_id, _ = _store_v1_in_the_older_format(path)
+    before = _stored_v1(path)
+
+    assert service.ensure_initial_version(_config(path)).rules_version_id == version_id
+
+    current = service.get_current_rules_version()
+    added = service.create_rules_version_from_current(
+        changes={"coins": (*current.draft.coins, CoinRule("SOLUSDT", True, None))}, created_source="unit"
+    )
+    assert added.rules.version == "v2"
+    assert service.ensure_initial_version(_config(path)).rules_version_id == added.rules.rules_version_id
+    assert _stored_v1(path) == before
+
+
+def test_v1_in_an_older_format_still_conflicts_when_its_rules_differ_or_it_was_altered(tmp_path):
+    path = tmp_path / "rules.sqlite3"
+    service = TradingRulesService(TradingRulesStore(path))
+    service.ensure_initial_version(_config(path))
+    _, raw = _store_v1_in_the_older_format(path)
+    with TradingRulesStore(path)._connect() as conn:
+        conn.execute("UPDATE trading_rules_versions SET payload = ?", (raw + " ",))
+    with pytest.raises(TradingRulesError, match="v1"):
+        service.ensure_initial_version(_config(path))
+
+    other = tmp_path / "other.sqlite3"
+    service = TradingRulesService(TradingRulesStore(other))
+    service.ensure_initial_version(_config(other))
+    _store_v1_in_the_older_format(other, change={"stop_loss_pct": "0.009"})
+    with pytest.raises(TradingRulesError, match="v1"):
+        service.ensure_initial_version(_config(other))
+
+
+@pytest.mark.parametrize("where", ["rules", "coin"])
+def test_v1_with_a_field_this_program_does_not_know_conflicts(tmp_path, where):
+    path = tmp_path / "rules.sqlite3"
+    service = TradingRulesService(TradingRulesStore(path))
+    service.ensure_initial_version(_config(path))
+    change = {"future_limit": "1"}
+    if where == "coin":
+        change = {"coins": [{"symbol": "BTCUSDT", "enabled": True, "max_allocation_pct": None, "future_limit": "1"}]}
+    _store_v1_in_the_older_format(path, change=change)
+    with pytest.raises(TradingRulesError, match="v1"):
+        service.ensure_initial_version(_config(path))
 
 
 def test_reversion_to_prior_semantics_creates_new_immutable_version(tmp_path):

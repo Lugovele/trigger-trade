@@ -12,7 +12,7 @@ section 8 that a runtime entry point needs. Mainnet is impossible on this path.
   the real demo account, the accounting-day proof and owner messages. No create or cancel call can
   leave the process. Three independent guards: `NativeProfileConformanceReport.exposure_changing_enabled`
   stays `False` (the pump checks it before every create), the Stage A adapter has no write path, and
-  the launcher requires a read-only demo key (`/v5/user/query-api`, `readOnly == 1`).
+  the transport refuses everything but GET to the demo host. A read-only key is not required (6.5).
 - **Stage B0: conformance probe.** Owner-approved small post-only demo orders far from the market,
   then cancelled, to record evidence for each unresolved native-profile requirement (accepted-time
   provenance, TP/SL linkage, protected quantity, visibility margin for ABSENT, order-to-position delay).
@@ -53,7 +53,10 @@ section 8 that a runtime entry point needs. Mainnet is impossible on this path.
 - `hard_facts`: an in-memory instruments cache, refreshed outside transactions (start and every
   ~10 min; older than 1 h gives `None`). Never raises.
 - `venue_facts` (ChainConfiguration): a pure read of the same cache. `None` unless `account/info`
-  and `position/list` prove hedge mode and isolated margin.
+  and `position/list` prove hedge mode and isolated margin. In Stage A only, cross margin
+  (`REGULAR_MARGIN`) and one-way mode are accepted too (6.5) and reported in the heartbeat; the facts
+  still describe the isolated hedge profile, so Stage B must not create orders from them on such an
+  account.
 - `snapshot`: all USDT linear positions and open entry orders, paginated; positions read before and
   after orders; any mismatch or unfinished page gives `complete=False`. `observed_at` is the earliest
   venue `time` of the responses; the measured spread goes into `evidence_id`. Every symbol is included,
@@ -127,14 +130,15 @@ also the process role `canonical-chain-demo`.
   (the loop ignores them) (O2).
 - Refuses to start without `--bybit-demo` and `TRIGGERTRADE_CANONICAL_CHAIN_DEMO=enabled`, without a
   passing `validate_bybit_demo_runtime_env`, with live trading configured, without `--observe-only`
-  in Stage A, with a key that is not read-only, or with clock skew over 1 s against `/v5/market/time`
+  in Stage A, with a key the venue does not confirm, or with clock skew over 1 s against `/v5/market/time`
   (re-checked every cycle; skew stops the cycle, not the process). Skew is measured against the
   venue `time` in milliseconds at the midpoint of send and receive; a round trip over 1 s is itself
   a failed check (SEC-032).
-- **Read-only key (SEC-030):** start only when `/v5/user/query-api` gives `retCode == 0` and
-  `result.readOnly` is exactly the integer 1 (missing, null, the string "1" or anything else
-  refuses). Re-checked about every hour; a failed check stops the cycles. Nothing of the response
-  (api key, uid, IPs, permissions, note) is stored or logged; only `read_only=true` and its time.
+- **Key check (SEC-030, changed by decision 6.5):** start only when `/v5/user/query-api` gives
+  `retCode == 0` and `result.readOnly` is exactly the integer 1 or 0 (missing, null, a string or
+  anything else refuses). Re-checked about every hour; a failed check stops the cycles. Nothing of the
+  response (api key, uid, IPs, permissions, note) is stored or logged; only `READ_ONLY` or
+  `READ_WRITE` and its time.
 - The adapter builds its own demo `BybitConfig` and ignores env URL overrides.
 - Secrets: `merged_runtime_env` + `load_bybit_credentials`; nothing of the env, config, response
   bodies or exception messages is logged. Tests assert that a fake key and secret never appear.
@@ -180,7 +184,7 @@ also the process role `canonical-chain-demo`.
   while a unit of work is open; second process refused before migration; a schema with ordinary
   tables and no marker refused; the lock connection dropped while running stops the process;
   ordinary worker refuses the schema; network outage gives missing facts, not BLOCKED.
-- Manual smoke check by the owner after the read-only demo key is in `.env`: `--once`, then at least
+- Manual smoke check by the owner after the demo key is in `.env`: `--once`, then at least
   24 h across UTC midnight, then a short network cut.
 
 ## 4. Out of scope
@@ -215,3 +219,7 @@ feeds, mainnet, any change of demo account settings.
    isolated margin; the bot only checks them.
 4. The pinned rules are the version current in the owner's settings at start (must allow both
    directions).
+5. The existing demo key is used although it can write, and the margin mode stays as it is on the
+   account (cross). The owner found no position-mode option on Bybit, so one-way mode is accepted
+   while observing too. This replaces decision 3 for Stage A; Stage B needs isolated margin and
+   hedge mode again, or its own decision.

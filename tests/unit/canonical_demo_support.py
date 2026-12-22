@@ -26,6 +26,8 @@ class FakeDemoVenue:
 
     def __init__(self) -> None:
         self.read_only: object = 1
+        self.margin_mode = "ISOLATED_MARGIN"
+        self.position_indexes = (1, 2)
         self.skew_ms = 0
         self.outage: set[str] = set()
         self.calls: Counter[str] = Counter()
@@ -48,14 +50,14 @@ class FakeDemoVenue:
         if path == "/v5/user/query-api":
             return {"readOnly": self.read_only, "apiKey": FAKE_KEY, "note": "fake"}
         if path == "/v5/account/info":
-            return {"marginMode": "ISOLATED_MARGIN", "unifiedMarginStatus": 5}
+            return {"marginMode": self.margin_mode, "unifiedMarginStatus": 5}
         if path == "/v5/market/instruments-info":
             return {"list": [instrument_payload(query["symbol"])]}
         if path == "/v5/position/list":
             if "symbol" in query:
                 return {
                     "list": [
-                        {"symbol": query["symbol"], "positionIdx": index, "size": "0", "side": ""} for index in (1, 2)
+                        {"symbol": query["symbol"], "positionIdx": index, "size": "0", "side": ""} for index in self.position_indexes
                     ]
                 }
             return {"list": [], "nextPageCursor": ""}

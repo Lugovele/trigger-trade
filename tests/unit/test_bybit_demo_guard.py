@@ -1,4 +1,4 @@
-"""Demo-only transport, demo read client, read-only key check and clock skew (no network)."""
+"""Demo-only transport, demo read client, key check and clock skew (no network)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from triggertrade.exchanges.bybit import (
     build_demo_opener,
     demo_only_transport,
 )
-from triggertrade.execution.bybit_canonical import ReadOnlyBybitReader, check_read_only_key, measure_clock_skew
+from triggertrade.execution.bybit_canonical import ReadOnlyBybitReader, measure_clock_skew, read_key_access
 
 
 FAKE_KEY = "fake-demo-key-7f3a9c"
@@ -431,16 +431,20 @@ def _reader(body: bytes) -> tuple[ReadOnlyBybitReader, _Recorder]:
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(1, True), (0, False), (True, False), ("1", False), (1.0, False), (None, False), (2, False), ("missing", False)],
+    [
+        (1, "READ_ONLY"),
+        (0, "READ_WRITE"),
+        *((value, None) for value in (True, False, "0", "1", 1.0, 0.0, None, 2, "missing")),
+    ],
 )
-def test_read_only_check_accepts_exactly_the_integer_one(value, expected, caplog):
+def test_key_access_is_known_only_from_an_exact_integer(value, expected, caplog):
     result = {"apiKey": FAKE_KEY, "userID": 987654, "ips": ["10.0.0.1"], "note": "owner note"}
     if value != "missing":
         result["readOnly"] = value
     reader, inner = _reader(_body(result))
     caplog.set_level(logging.DEBUG)
 
-    assert check_read_only_key(reader) is expected
+    assert read_key_access(reader) == expected
 
     assert urlsplit(inner.requests[0].full_url).path == "/v5/user/query-api"
     for private in (FAKE_KEY, "987654", "10.0.0.1", "owner note"):
@@ -448,15 +452,15 @@ def test_read_only_check_accepts_exactly_the_integer_one(value, expected, caplog
         assert private not in repr(vars(reader))
 
 
-def test_read_only_check_refuses_on_a_venue_error_or_a_failed_read(caplog):
+def test_key_access_is_unknown_on_a_venue_error_or_a_failed_read(caplog):
     reader, _ = _reader(_body({"readOnly": 1}, ret_code=10003, ret_msg=FAKE_KEY))
-    assert check_read_only_key(reader) is False
+    assert read_key_access(reader) is None
 
     def broken(request, timeout):
         raise OSError(FAKE_SECRET)
 
     client = BybitDemoReadClient(credentials=CREDENTIALS, linear_symbols={"BTCUSDT"}, transport=broken)
-    assert check_read_only_key(ReadOnlyBybitReader(client)) is False
+    assert read_key_access(ReadOnlyBybitReader(client)) is None
     assert FAKE_KEY not in caplog.text and FAKE_SECRET not in caplog.text
 
 

@@ -2523,7 +2523,8 @@ def _reference_backend_script(payload: str) -> str:
     }
     const stopLossRow = qa(".rule-row", body).find(row => q(".rule-name", row)?.textContent?.trim() === "Stop Loss");
     if(stopLossRow){
-      qa(".mode-btn", stopLossRow).forEach((button, index) => button.classList.toggle("active", index === 0));
+      const activeMode = String(pr.stop_loss_mode || "FIXED").toUpperCase();
+      qa(".mode-btn", stopLossRow).forEach(button => button.classList.toggle("active", button.textContent.trim().toUpperCase() === activeMode));
     }
     const leverageSelect = qa(".rule-row", body).find(row => q(".rule-name", row)?.textContent?.trim() === "Leverage")?.querySelector("select");
     if(leverageSelect && pr.leverage) leverageSelect.value = String(pr.leverage).endsWith("x") ? String(pr.leverage) : String(pr.leverage) + "x";
@@ -2667,6 +2668,7 @@ def _reference_backend_script(payload: str) -> str:
         take_profit_mode: ruleModeValue(body, "Take Profit", pr.take_profit_mode || "DYNAMIC"),
         fixed_take_profit_pct: ruleInputValue(body, "Fixed Take Profit", pr.fixed_take_profit_pct),
         minimum_take_profit_pct: ruleInputValue(body, "Minimum Take Profit", pr.minimum_take_profit_pct),
+        stop_loss_mode: ruleModeValue(body, "Stop Loss", pr.stop_loss_mode || "FIXED"),
         stop_loss_pct: ruleInputValue(body, "Stop Loss", pr.stop_loss_pct),
         minimum_risk_reward: ruleInputValue(body, "Minimum Risk / Reward", pr.minimum_risk_reward),
         minimum_net_edge_pct: ruleInputValue(body, "Minimum Net Edge", pr.minimum_net_edge_pct),

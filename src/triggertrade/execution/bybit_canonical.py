@@ -14,6 +14,7 @@ private data, so no exception text, response body or traceback is ever logged.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -151,9 +152,11 @@ class ReadOnlyBybitReader:
 
 # Helpers for the launcher ---------------------------------------------------------------------
 
+KEY_ACCESS = {1: "READ_ONLY", 0: "READ_WRITE"}
 
-def check_read_only_key(reader: ReadOnlyBybitReader) -> bool:
-    """True only when `/v5/user/query-api` answers retCode 0 and `result.readOnly` is exactly int 1.
+
+def read_key_access(reader: ReadOnlyBybitReader) -> str | None:
+    """`READ_ONLY` or `READ_WRITE` as `/v5/user/query-api` states it (exact int 1 or 0), else None.
 
     Nothing of the response (key, uid, IPs, permissions, note) is kept or logged.
     """
@@ -161,12 +164,12 @@ def check_read_only_key(reader: ReadOnlyBybitReader) -> bool:
     try:
         response = reader.api_key_info()
         if response.ret_code != 0:
-            return False
+            return None
         value = response.result.get("readOnly") if isinstance(response.result, Mapping) else None
-        return type(value) is int and value == 1
+        return KEY_ACCESS.get(value) if type(value) is int else None
     except Exception as exc:  # noqa: BLE001 - a failed check refuses.
-        _LOGGER.warning("read-only key check failed: %s", describe_failure(exc))
-        return False
+        _LOGGER.warning("key check failed: %s", describe_failure(exc))
+        return None
 
 
 @dataclass(frozen=True)
@@ -221,8 +224,11 @@ def venue_time_ms(response: BybitResponse) -> int | None:
 @dataclass(frozen=True)
 class _VenueEntry:
     instrument: FuturesInstrument | None
-    hedge_mode: bool
+    position_mode: str
     fetched_at: datetime
+
+
+_KNOWN_MARGIN_MODES = ("ISOLATED_MARGIN", "REGULAR_MARGIN", "PORTFOLIO_MARGIN")
 
 
 class BybitVenueFactsCache:
@@ -230,7 +236,10 @@ class BybitVenueFactsCache:
 
     `hard_facts` and `venue_facts` are pure reads of this cache: no network, never raise.
     An entry older than `max_age` counts as missing. `venue_facts` is None unless
-    `account/info` proved isolated margin and `position/list` of the symbol proved hedge mode.
+    `account/info` proved an accepted margin mode and `position/list` of the symbol an accepted
+    position mode. Isolated margin and hedge mode are always accepted; cross margin and one-way mode
+    only with `observe_only` (the grant facts still describe the isolated hedge profile, so no order
+    may be created from them).
     """
 
     def __init__(
@@ -242,6 +251,7 @@ class BybitVenueFactsCache:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         refresh_every: timedelta = timedelta(minutes=10),
         max_age: timedelta = timedelta(hours=1),
+        observe_only: bool = False,
     ) -> None:
         self._reader = reader
         self._symbols = tuple(dict.fromkeys(item.strip().upper() for item in symbols))
@@ -250,8 +260,11 @@ class BybitVenueFactsCache:
         self._refresh_every = refresh_every
         self._max_age = max_age
         self._entries: dict[str, _VenueEntry] = {}
-        self._isolated_margin = False
-        self._isolated_at: datetime | None = None
+        self._margin_modes = {"ISOLATED_MARGIN"} | ({"REGULAR_MARGIN"} if observe_only else set())
+        self._position_modes = {"HEDGE"} | ({"ONE_WAY"} if observe_only else set())
+        self._margin_accepted = False
+        self._margin_at: datetime | None = None
+        self.margin_mode = "UNKNOWN"
         self._last_attempt: datetime | None = None
         self.refresh_failures = 0
 
@@ -268,11 +281,16 @@ class BybitVenueFactsCache:
         self._last_attempt = now
         try:
             info = self._reader.account_info()
-            self._isolated_margin = info.result.get("marginMode") == "ISOLATED_MARGIN"
-            self._isolated_at = now
+            mode = info.result.get("marginMode")
+            self._margin_accepted = isinstance(mode, str) and mode in self._margin_modes
+            self._margin_at = now
+            self.margin_mode = mode if mode in _KNOWN_MARGIN_MODES else "UNKNOWN"
+            if self._margin_accepted and mode != "ISOLATED_MARGIN":
+                _LOGGER.warning("the account uses cross margin; accepted while only observing")
         except Exception as exc:  # noqa: BLE001 - unproven mode leaves venue facts missing.
             self.refresh_failures += 1
-            self._isolated_margin = False
+            self._margin_accepted = False
+            self.margin_mode = "UNKNOWN"
             _LOGGER.warning("account mode read failed: %s", describe_failure(exc))
         for symbol in self._symbols:
             self._refresh_symbol(symbol, now)
@@ -290,8 +308,12 @@ class BybitVenueFactsCache:
                 instrument = with_catalog_hash(parsed, catalog_hash((parsed,)))
             positions = self._reader.symbol_positions(physical)
             indexes = {_int(item.get("positionIdx")) for item in positions.result.get("list") or []}
-            hedge = {1, 2} <= indexes and 0 not in indexes
-            self._entries[symbol] = _VenueEntry(instrument=instrument, hedge_mode=hedge, fetched_at=now)
+            mode = "UNKNOWN"
+            if {1, 2} <= indexes and 0 not in indexes:
+                mode = "HEDGE"
+            elif indexes == {0}:
+                mode = "ONE_WAY"
+            self._entries[symbol] = _VenueEntry(instrument=instrument, position_mode=mode, fetched_at=now)
         except Exception as exc:  # noqa: BLE001 - one coin's failure leaves only its facts missing.
             self.refresh_failures += 1
             _LOGGER.warning("venue facts read failed for %s: %s", symbol, describe_failure(exc))
@@ -321,7 +343,7 @@ class BybitVenueFactsCache:
     def venue_facts(self, symbol: str) -> dict[str, Any] | None:
         try:
             entry = self._fresh(symbol)
-            if entry is None or entry.instrument is None or not entry.hedge_mode or not self._isolated_proven():
+            if entry is None or entry.instrument is None or not self.mode_proven(symbol):
                 return None
             if self._builder is None:
                 return None
@@ -332,13 +354,19 @@ class BybitVenueFactsCache:
 
     def mode_proven(self, symbol: str) -> bool:
         entry = self._fresh(symbol)
-        return entry is not None and entry.hedge_mode and self._isolated_proven()
+        return entry is not None and entry.position_mode in self._position_modes and self._margin_proven()
 
-    def _isolated_proven(self) -> bool:
+    def position_modes(self) -> dict[str, int]:
+        """How many symbols are known to be in each position mode."""
+
+        entries = (self._fresh(symbol) for symbol in self._symbols)
+        return dict(Counter("UNKNOWN" if entry is None else entry.position_mode for entry in entries))
+
+    def _margin_proven(self) -> bool:
         return (
-            self._isolated_margin
-            and self._isolated_at is not None
-            and self._clock() - self._isolated_at <= self._max_age
+            self._margin_accepted
+            and self._margin_at is not None
+            and self._clock() - self._margin_at <= self._max_age
         )
 
     def _fresh(self, symbol: str) -> _VenueEntry | None:
@@ -711,8 +739,8 @@ __all__ = [
     "BybitVenueFactsCache",
     "ClockSkewCheck",
     "ReadOnlyBybitReader",
-    "check_read_only_key",
     "measure_clock_skew",
+    "read_key_access",
     "research_v1_venue_facts_builder",
     "venue_time_ms",
 ]

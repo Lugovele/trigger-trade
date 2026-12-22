@@ -108,6 +108,33 @@ def test_observe_only_process_sends_no_write_and_reports_running(settings_db, ca
         assert FAKE_KEY not in caplog.text and FAKE_SECRET not in caplog.text
 
 
+def test_account_modes_and_a_read_write_key_are_accepted_only_while_entries_are_off(settings_db, monkeypatch):
+    def venue():
+        fake = FakeDemoVenue()
+        fake.margin_mode, fake.read_only, fake.position_indexes = "REGULAR_MARGIN", 0, (0,)
+        return fake
+
+    with _schemas(2) as (observing, entering):
+        process, fake = _build(settings_db, observing, venue())
+        try:
+            assert process.run_once().ran
+            assert process.facts.mode_proven("SOLUSDT")
+            assert set(fake.methods) == {"GET"}
+            metadata = _heartbeats(observing)[CANONICAL_LOOP_COMPONENT].metadata
+            assert metadata["margin_mode"] == "REGULAR_MARGIN"
+            assert metadata["position_modes"].startswith("ONE_WAY=")
+        finally:
+            process.close()
+
+        monkeypatch.setattr(launcher, "ENTRIES_ENABLED", True)
+        process, _ = _build(settings_db, entering, venue())
+        try:
+            process.facts.refresh(force=True)
+            assert not process.facts.mode_proven("SOLUSDT")
+        finally:
+            process.close()
+
+
 def test_second_launcher_is_refused_before_migrating(settings_db, monkeypatch):
     with _schemas() as (schema,):
         process, _ = _build(settings_db, schema)
