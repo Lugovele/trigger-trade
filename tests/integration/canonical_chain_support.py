@@ -52,6 +52,8 @@ class ScriptedSituations:
         self.missing: set[datetime] = set()
         self.arrives: set[datetime] = set()
         self.refreshed: list[tuple[str, datetime]] = []
+        # Evaluations of (symbol, cutoff) that still find no market facts before they arrive.
+        self.inputs_late: dict[tuple[str, datetime], int] = {}
 
     def refresh(self, *, symbol: str, cutoff: datetime) -> None:
         self.refreshed.append((symbol, cutoff))
@@ -60,6 +62,15 @@ class ScriptedSituations:
 
     def evaluate(self, *, symbol: str, cutoff: datetime) -> Situation:
         self.evaluated.append((symbol, cutoff))
+        if self.inputs_late.get((symbol, cutoff), 0) > 0:
+            self.inputs_late[(symbol, cutoff)] -= 1
+            return Situation(
+                symbol=symbol,
+                cutoff=cutoff,
+                formation_predicate=TriggerResult.UNAVAILABLE,
+                evidence_digest=canonical_json_digest({"symbol": symbol, "cutoff": cutoff.isoformat(), "late": True}),
+                reason_code="MARKET_INPUTS_UNAVAILABLE",
+            )
         matched = (symbol, cutoff) in self.matches
         default = TriggerResult.TRUE if matched else TriggerResult.FALSE
         return Situation(
@@ -148,6 +159,8 @@ class Chain:
     messages: list[dict] = field(default_factory=list)
     # How far the bot's clock is past the last candle: data of a cutoff is awaited for 60 seconds.
     late: timedelta = timedelta(0)
+    # Observe-only (demo plan section 2.4): an entry that could be sent ends as CREATES_NOT_ENABLED.
+    entries_enabled: bool = True
 
     def use_rules(self, **draft_changes) -> None:
         """Start a new process with another rules version."""
@@ -169,6 +182,7 @@ class Chain:
             account=self.exchange,
             heartbeats=self.heartbeats,
             worker_id=f"worker-{uuid.uuid4().hex[:8]}",
+            entries_enabled=self.entries_enabled,
         )
         return self.loop
 

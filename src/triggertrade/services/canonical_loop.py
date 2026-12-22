@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 import logging
 import threading
 from typing import Any
@@ -31,7 +32,7 @@ from triggertrade.services.canonical_execution import (
     recent_failed_dispatches,
 )
 from triggertrade.services.canonical_portfolio import CanonicalPortfolio
-from triggertrade.services.canonical_situation import SituationEvaluator
+from triggertrade.services.canonical_situation import Situation, SituationEvaluator
 from triggertrade.services.trading_worker import (
     PostgresMessageClient,
     RuntimeHeartbeatStore,
@@ -93,6 +94,7 @@ class CanonicalLoop:
         worker_id: str | None = None,
         read_attempts: int = 3,
         read_pause: Callable[[], None] = lambda: None,
+        entries_enabled: bool = True,
     ) -> None:
         self._factory = factory
         # The owner's choice of coins is read once per cycle, outside every transaction, and the
@@ -112,6 +114,7 @@ class CanonicalLoop:
             conformance=conformance,
             read_attempts=read_attempts,
             read_pause=read_pause,
+            entries_enabled=entries_enabled,
         )
         self._read_attempts = max(1, read_attempts)
         self._read_pause = read_pause
@@ -127,6 +130,9 @@ class CanonicalLoop:
         self._transient_failures: dict[str, int] = {}
         self._started = False
         self._evaluated: dict[str, datetime] = {}
+        # A cutoff whose market facts are missing is tried again until the next cutoff begins.
+        self._unresolved: dict[str, Situation] = {}
+        self._given_up: dict[str, int] = {}
         self._checked_ahead: dict[str, datetime] = {}
         # Unexplained differences of the previous account comparison. A restart needs none of them.
         self._differences: dict[str, Any] = {}
@@ -434,20 +440,41 @@ class CanonicalLoop:
         """Once per coin and cutoff. A closed coin is tried again in the next cycle.
 
         If it opened after the cutoff, the match is refused: an epoch never uses older facts.
+        When the market facts of the cutoff are missing, the cutoff is tried again in the next
+        cycles until the next cutoff begins; only then is it recorded as unavailable and counted.
         """
 
         cutoff = _floor(self._config.clock())
         for symbol in self._symbols:
             if symbol in self._evaluated and cutoff <= self._evaluated[symbol]:
                 continue
+            pending = self._unresolved.get(symbol)
+            if pending is not None and pending.cutoff < cutoff:
+                del self._unresolved[symbol]
+                self._given_up[symbol] = self._given_up.get(symbol, 0) + 1
+                _LOGGER.warning(
+                    "market facts of %s at %s never arrived: %s", symbol, _text_time(pending.cutoff), pending.reason_code
+                )
+                with PostgresUnitOfWork(self._factory) as uow:
+                    self._chain(uow.connection).apply_situation(pending)
+                self._evaluated[symbol] = pending.cutoff
             with PostgresUnitOfWork(self._factory) as uow:
                 if not self._chain(uow.connection).needs_evaluation(symbol=symbol):
                     continue
             situation = self._situations.evaluate(symbol=symbol, cutoff=cutoff)
+            if situation.reason_code in _RETRIED_SITUATION_REASONS:
+                self._unresolved[symbol] = situation
+                continue
+            self._unresolved.pop(symbol, None)
             with PostgresUnitOfWork(self._factory) as uow:
                 if self._chain(uow.connection).apply_situation(situation) == "matched":
                     report.matches.append(symbol)
             self._evaluated[symbol] = cutoff
+
+    def given_up_cutoffs(self) -> dict[str, int]:
+        """Per coin: cutoffs whose market facts never arrived before the next cutoff began."""
+
+        return dict(self._given_up)
 
     def _create_entries(self, report: LoopReport) -> None:
         submission = self._pump.submit_ready(
@@ -519,7 +546,13 @@ class CanonicalLoop:
         with PostgresUnitOfWork(self._factory) as uow:
             portfolio = self._portfolio(uow.connection)
             portfolio.state()
-            portfolio.ensure_day(at=now, wallet_capital_at=self._account.wallet_capital_at)
+            boundary = portfolio.unproven_day_boundary(at=now)
+        # The account is read outside every transaction, so a slow network call holds no locks.
+        capital = None if boundary is None else self._wallet_capital(boundary)
+        with PostgresUnitOfWork(self._factory) as uow:
+            self._portfolio(uow.connection).ensure_day(
+                at=now, wallet_capital_at=lambda instant: capital if instant == boundary else None
+            )
         self._confirm(report)
         with PostgresUnitOfWork(self._factory) as uow:
             portfolio = self._portfolio(uow.connection)
@@ -529,6 +562,15 @@ class CanonicalLoop:
             report.unconfirmed_coins = [
                 coin.symbol for coin in state.coins if coin.health is not PortfolioHealth.LIVE
             ]
+
+    def _wallet_capital(self, instant: datetime) -> Decimal | None:
+        """Wallet capital at the day boundary; a failed read is missing, never a blocked loop."""
+
+        try:
+            return self._account.wallet_capital_at(instant)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("wallet capital is not read: %s", describe_failure(exc))
+            return None
 
     def _confirm(self, report: LoopReport) -> None:
         """The supervision of this same cycle has just read every open tranche."""
@@ -670,6 +712,10 @@ class CanonicalLoop:
             )
         except Exception as exc:  # noqa: BLE001 - a lost status record must not stop supervision.
             _LOGGER.error("heartbeat was not stored: %s", describe_failure(exc))
+
+
+# Missing market facts, not a market answer: the cutoff is asked again while it is the newest one.
+_RETRIED_SITUATION_REASONS = frozenset({"MARKET_INPUTS_UNAVAILABLE", "MARKET_SOURCE_FAILED"})
 
 
 def _floor(value: datetime) -> datetime:

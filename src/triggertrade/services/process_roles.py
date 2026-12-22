@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+import logging
 import os
 import signal
+import threading
 import time
 from typing import Callable, Mapping, Protocol
 
@@ -13,11 +15,15 @@ from triggertrade.config import ConfigError
 from triggertrade.services.runtime_storage import canonical_runtime_state_store_from_env
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 class RuntimeProcessRole(StrEnum):
     WEB = "web"
     TRADING_WORKER = "trading-worker"
     SCHEDULER = "scheduler"
     RESEARCH_WORKER = "research-worker"
+    CANONICAL_CHAIN_DEMO = "canonical-chain-demo"
 
 
 class ProcessRoleError(RuntimeError):
@@ -84,6 +90,7 @@ def run_process_role(
     web_server_factory: Callable[[Mapping[str, str]], tuple[object, object]] | None = None,
     trading_worker_factory: Callable[[Mapping[str, str]], object] | None = None,
     scheduler_factory: Callable[[Mapping[str, str]], object] | None = None,
+    canonical_demo_factory: Callable[[Mapping[str, str]], object] | None = None,
     install_signal_handlers: bool = True,
 ) -> int:
     runtime_env = dict(os.environ if env is None else env)
@@ -108,6 +115,13 @@ def run_process_role(
             runtime_env,
             max_cycles=max_cycles,
             scheduler_factory=scheduler_factory,
+            install_signal_handlers=install_signal_handlers,
+        )
+    if selection.role is RuntimeProcessRole.CANONICAL_CHAIN_DEMO:
+        return _run_canonical_chain_demo_role(
+            runtime_env,
+            max_cycles=max_cycles,
+            canonical_demo_factory=canonical_demo_factory,
             install_signal_handlers=install_signal_handlers,
         )
     raise ProcessRoleError(f"unsupported TriggerTrade process role: {selection.role}")
@@ -173,6 +187,52 @@ def _run_scheduler_role(
     return 0
 
 
+def _run_canonical_chain_demo_role(
+    env: Mapping[str, str],
+    *,
+    max_cycles: int | None,
+    canonical_demo_factory: Callable[[Mapping[str, str]], object] | None,
+    install_signal_handlers: bool,
+) -> int:
+    """Stage A of the canonical chain on Bybit Demo, built by the same launcher as the command line.
+
+    Choosing this role is the explicit `--bybit-demo` choice; Stage A is observe-only, so the role
+    always asks for `--observe-only`. Every other start check of the launcher still applies.
+    """
+
+    from triggertrade.services.canonical_demo_runtime import (
+        EXIT_REFUSED,
+        EXIT_STOPPED,
+        CanonicalDemoOptions,
+        CanonicalDemoRefused,
+        build_canonical_demo_process,
+    )
+    from triggertrade.services.canonical_execution import describe_failure
+
+    if canonical_demo_factory is None:
+        canonical_demo_factory = lambda source: build_canonical_demo_process(
+            source, CanonicalDemoOptions(bybit_demo=True, observe_only=True)
+        )
+    # Same guard as the command line: a refusal shows its fixed reason, any other failure only
+    # its type and place, so no exception text (a DSN, a venue answer) or traceback is printed.
+    try:
+        process = canonical_demo_factory(env)
+    except CanonicalDemoRefused as exc:
+        _LOGGER.error("canonical chain demo refused to start: %s", exc)
+        return EXIT_REFUSED
+    except Exception as exc:  # noqa: BLE001 - type and place only, never the message.
+        _LOGGER.error("canonical chain demo failed to start: %s", describe_failure(exc))
+        return EXIT_REFUSED
+    stop = threading.Event()
+    if install_signal_handlers:
+        _install_stop_signal_handlers(stop.set)
+    try:
+        return int(process.run_forever(stop, max_cycles=max_cycles))
+    except Exception as exc:  # noqa: BLE001 - type and place only, never the message or a traceback.
+        _LOGGER.error("canonical chain demo stopped: %s", describe_failure(exc))
+        return EXIT_STOPPED
+
+
 def _install_stop_signal_handlers(stop: Callable[[], None]) -> None:
     def handle_stop(signum, frame):  # noqa: ANN001 - signal handler signature is fixed by stdlib.
         stop()
@@ -197,6 +257,7 @@ def _parse_role(value: str) -> RuntimeProcessRole:
         "orchestrator": RuntimeProcessRole.SCHEDULER,
         "research-worker": RuntimeProcessRole.RESEARCH_WORKER,
         "research": RuntimeProcessRole.RESEARCH_WORKER,
+        "canonical-chain-demo": RuntimeProcessRole.CANONICAL_CHAIN_DEMO,
     }
     try:
         return aliases[normalized]

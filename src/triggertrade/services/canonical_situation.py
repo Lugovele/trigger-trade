@@ -104,6 +104,9 @@ class SituationEvaluator:
         except ValueError as exc:
             _LOGGER.warning("situation is unavailable for %s at %s: %s", symbol, cutoff, describe_failure(exc))
             return _unavailable(symbol, cutoff, str(exc))
+        except Exception as exc:  # noqa: BLE001 - a failing market source is missing data, not a blocked loop.
+            _LOGGER.warning("situation is unavailable for %s at %s: %s", symbol, cutoff, describe_failure(exc))
+            return _unavailable(symbol, cutoff, "MARKET_SOURCE_FAILED")
 
     def _evaluate(self, *, symbol: str, cutoff: datetime) -> Situation:
         inputs = self._market.inputs(symbol=symbol, cutoff=cutoff)
@@ -147,7 +150,11 @@ class SituationEvaluator:
         return self._with_handoff(situation, inputs, resolution)
 
     def _with_handoff(self, situation: Situation, inputs: MarketInputs, resolution) -> Situation:
-        price = self._market.last_traded_price(symbol=situation.symbol, cutoff=situation.cutoff)
+        try:
+            price = self._market.last_traded_price(symbol=situation.symbol, cutoff=situation.cutoff)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("last traded price is not read for %s: %s", situation.symbol, describe_failure(exc))
+            price = None
         if price is None:
             return replace(situation, reason_code="LAST_TRADED_PRICE_UNAVAILABLE")
         try:

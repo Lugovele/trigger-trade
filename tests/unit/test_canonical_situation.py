@@ -99,3 +99,21 @@ def test_condition_of_a_placed_order_is_read_when_it_is_computed(monkeypatch):
     evaluator = SituationEvaluator(research_set=SETS["SET-R-001-V1"], trigger_rules=RULES, market=_Market(("100",) * 10))
     (observation,) = evaluator.pending_observations(symbol="SOLUSDT", cutoff=CUTOFF, condition_ids=("c-1",))
     assert (observation.status.value, observation.observed_value) == ("AVAILABLE", "0.1")
+
+
+class _BrokenMarket:
+    def inputs(self, *, symbol, cutoff):
+        raise RuntimeError("network down")
+
+    def last_traded_price(self, *, symbol, cutoff):
+        raise RuntimeError("network down")
+
+    def refresh(self, *, symbol, cutoff):
+        return None
+
+
+def test_market_source_that_fails_gives_unavailable_data_not_an_error():
+    evaluator = SituationEvaluator(research_set=SETS["SET-R-001-V1"], trigger_rules=RULES, market=_BrokenMarket())
+    situation = evaluator.evaluate(symbol="SUIUSDT", cutoff=CUTOFF)
+    assert situation.formation_predicate is TriggerResult.UNAVAILABLE
+    assert situation.reason_code == "MARKET_SOURCE_FAILED"

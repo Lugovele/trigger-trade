@@ -624,6 +624,10 @@ def build_canonical_runtime_from_env(env: dict[str, str]):
         CanonicalResearchDemoExecutionExecutor,
         CanonicalResearchDemoTradingCycleProvider,
     )
+    from triggertrade.services.canonical_schema_ownership import (
+        OrdinaryWorkerConnectionFactory,
+        refuse_canonical_schema,
+    )
     from triggertrade.services.runtime_storage import require_canonical_durable_runtime_state
     from triggertrade.services.trading_worker import build_target_trading_worker
 
@@ -633,6 +637,8 @@ def build_canonical_runtime_from_env(env: dict[str, str]):
     validate_canonical_runtime_config(config)
     validate_bybit_demo_private_runtime_env(runtime_env, config)
     settings = PostgresSettings.from_env(runtime_env)
+    # A schema owned by the canonical chain demo is refused before anything touches it.
+    refuse_canonical_schema(dsn=settings.dsn, schema=settings.schema)
     apply_postgres_migrations(dsn=settings.dsn, schema=settings.schema)
     factory = PostgresConnectionFactory(dsn=settings.dsn, schema=settings.schema)
     credentials = load_bybit_credentials(runtime_env)
@@ -682,7 +688,9 @@ def build_canonical_runtime_from_env(env: dict[str, str]):
         instrument_provider=lambda symbol: _research_backtest_instrument(market_client, symbol),
     )
     return build_target_trading_worker(
-        factory=factory,
+        # Every message-client connection rechecks the owner marker, so the first claim of each
+        # worker cycle stops the worker once the canonical chain owns this schema.
+        factory=OrdinaryWorkerConnectionFactory(dsn=settings.dsn, schema=settings.schema),
         runtime_store=PostgresRuntimeStore(factory),
         operator_executor=operator_executor,
         research_backtest_executor=research_backtest_executor,
@@ -742,6 +750,12 @@ def build_legacy_demo_futures_runtime_from_env(env: dict[str, str]):
     validate_canonical_runtime_config(config)
     validate_bybit_demo_private_runtime_env(runtime_env, config)
     db_path = runtime_db_path(config, runtime_env)
+    if str(runtime_env.get("TRIGGERTRADE_POSTGRES_DSN") or "").strip():
+        from triggertrade.persistence import PostgresSettings
+        from triggertrade.services.canonical_schema_ownership import refuse_canonical_schema
+
+        settings = PostgresSettings.from_env(runtime_env)
+        refuse_canonical_schema(dsn=settings.dsn, schema=settings.schema)
     ensure_runtime_registry_initialized(db_path)
     runtime_store = runtime_state_store_from_env(runtime_env, db_path)
     credentials = load_bybit_credentials(runtime_env)

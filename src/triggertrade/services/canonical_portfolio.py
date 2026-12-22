@@ -215,6 +215,18 @@ class CanonicalPortfolio:
             return _ZERO
         return Decimal(record.day.daily_portfolio_base) * coin.max_allocation_pct
 
+    def unproven_day_boundary(self, *, at: str) -> datetime | None:
+        """The boundary instant whose wallet capital the day still needs, or None when proven.
+
+        The account is read outside the transaction with this instant, then passed to `ensure_day`.
+        """
+
+        window = accounting_day_window(at)
+        record = self._days.get_day(portfolio_id=self._portfolio_id, accounting_day_id=window.accounting_day_id)
+        if record is not None and record.day.rollover_state is RolloverState.PROVEN:
+            return None
+        return _instant(window.boundary_start_at)
+
     def ensure_day(self, *, at: str, wallet_capital_at: Callable[[datetime], Decimal | None]) -> None:
         """Create the accounting day, or give an unproven day its boundary value."""
 

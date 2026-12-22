@@ -951,7 +951,9 @@ def test_error_text_of_the_exchange_is_never_stored_or_logged(monkeypatch, caplo
         monkeypatch.setattr(chain.exchange, "hard_facts", leak)
         chain.match_next()
         chain.step()
-        assert chain.loop.blocked_reason.startswith("creates:RuntimeError@")
+        assert chain.loop.blocked_reason is None
+        assert chain.exchange._orders == {}
+        assert "RuntimeError@" in caplog.text
         assert "private-marker" not in caplog.text
         assert "private-marker" not in str(chain.heartbeats.records)
 

@@ -92,9 +92,13 @@ class LifecycleExecutionPump:
         conformance: NativeProfileConformanceReport | None = None,
         read_attempts: int = 3,
         read_pause: Callable[[], None] = lambda: None,
+        entries_enabled: bool = True,
     ) -> None:
         self._factory = factory
         self._port = port
+        # Observe-only (demo plan section 2.4): an entry that could be sent ends at once as
+        # CREATES_NOT_ENABLED, so it holds no capital and no coin slot.
+        self._entries_enabled = entries_enabled
         self._clock = clock
         self._conformance = conformance
         # A lookup without an answer is repeated; a create or cancel call never is (v1.2.20 section 3).
@@ -138,7 +142,15 @@ class LifecycleExecutionPump:
         for attempt in range(self._read_attempts):
             if attempt:
                 self._read_pause()
-            observation = self._port.observe(symbol=ledger.identity["symbol"], client_order_id=ledger.client_order_id)
+            try:
+                observation = self._port.observe(
+                    symbol=ledger.identity["symbol"], client_order_id=ledger.client_order_id
+                )
+            except Exception as exc:  # noqa: BLE001 - a failed lookup is an unknown outcome.
+                _LOGGER.warning("order lookup failed: %s", describe_failure(exc))
+                observation = OrderObservation(
+                    presence=OrderPresence.UNKNOWN, observed_at=self._clock(), reason_code="LOOKUP_FAILED"
+                )
             if observation.presence is not OrderPresence.UNKNOWN:
                 break
         return observation
@@ -238,7 +250,7 @@ class LifecycleExecutionPump:
             if answer.decision is not EntryDecision.SEND:
                 report.waiting.append(f"{ledger.tranche_id}:{answer.reason_code}")
                 continue
-            if not self._creates_allowed():
+            if self._entries_enabled and not self._creates_allowed():
                 report.waiting.append(f"{ledger.tranche_id}:CREATES_NOT_ALLOWED")
                 continue
             with PostgresUnitOfWork(self._factory) as uow:
@@ -246,8 +258,32 @@ class LifecycleExecutionPump:
             if refused is not None:
                 report.waiting.append(f"{ledger.tranche_id}:{refused}")
                 continue
+            if not self._entries_enabled:
+                # The same venue-limit check as a real create, so "would have entered" never claims
+                # more than a create would have had; then it is recorded and nothing is sent.
+                if self._checked_order(ledger, report, requested_at=self._clock()) is not None:
+                    self._fail_before_create(ledger, reason_code="CREATES_NOT_ENABLED")
+                continue
             self._submit_one(ledger, report, refusal=refusal)
         return report
+
+    def _checked_order(self, ledger: TrancheLedger, report: PumpReport, *, requested_at: datetime) -> Any:
+        """The entry order when the venue limits allow it; otherwise the entry waits or ends here."""
+
+        order = self._entry_order(ledger, requested_at=requested_at)
+        try:
+            facts = self._port.hard_facts(symbol=order.symbol)
+        except Exception as exc:  # noqa: BLE001 - unreadable venue facts mean waiting, not a blocked loop.
+            _LOGGER.warning("venue facts are not read for %s: %s", order.symbol, describe_failure(exc))
+            facts = None
+        if facts is None:
+            report.waiting.append(f"{ledger.tranche_id}:VENUE_FACTS_UNAVAILABLE")
+            return None
+        violation = hard_fact_violation(order, facts)
+        if violation is not None:
+            self._fail_before_create(ledger, reason_code=violation)
+            return None
+        return order
 
     def _creates_allowed(self) -> bool:
         """Only the simulator may create orders without a certified exchange profile."""
@@ -260,14 +296,8 @@ class LifecycleExecutionPump:
         self, ledger: TrancheLedger, report: PumpReport, *, refusal: Callable[[Any, TrancheLedger], str | None]
     ) -> None:
         requested_at = self._clock()
-        order = self._entry_order(ledger, requested_at=requested_at)
-        facts = self._port.hard_facts(symbol=order.symbol)
-        if facts is None:
-            report.waiting.append(f"{ledger.tranche_id}:VENUE_FACTS_UNAVAILABLE")
-            return
-        violation = hard_fact_violation(order, facts)
-        if violation is not None:
-            self._fail_before_create(ledger, reason_code=violation)
+        order = self._checked_order(ledger, report, requested_at=requested_at)
+        if order is None:
             return
         cutpoint = self._claim(ledger, report, started=requested_at, refusal=refusal)
         if cutpoint is None:
